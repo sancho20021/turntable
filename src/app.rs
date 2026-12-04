@@ -217,6 +217,7 @@ fn run_app<const DECKS: usize>(
             &shutdown,
             options,
             events_snd.clone(),
+            Arc::clone(&tray_state),
             notices.clone(),
         )),
     };
@@ -409,11 +410,18 @@ fn start_card_reader(
     shutdown: &Arc<AtomicBool>,
     options: &Options,
     events: Sender<InputEvent>,
+    tray_state: Arc<RwLock<TrayState>>,
     notices: Notices,
 ) -> CardReader {
     let library = open_library(options.cards_config);
 
-    match card_reader::start(Arc::clone(shutdown), Box::new(library), events, notices) {
+    match card_reader::start(
+        Arc::clone(shutdown),
+        Box::new(library),
+        events,
+        tray_state,
+        notices,
+    ) {
         Ok(reader) => reader,
         Err(e) => {
             eprintln!(

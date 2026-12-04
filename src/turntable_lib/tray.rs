@@ -70,6 +70,17 @@ pub enum TrayState {
     Failed { track: TrackRef, error: String },
 }
 
+impl TrayState {
+    /// Whether this track is the one being prepared or held.
+    pub fn holds(&self, path: &str) -> bool {
+        match self {
+            TrayState::Preparing { track, .. } => track.path == path,
+            TrayState::Ready { info } => info.track.path == path,
+            TrayState::Empty | TrayState::Failed { .. } => false,
+        }
+    }
+}
+
 /// Everything the tray needs to serve one deck.
 ///
 /// Built by [`crate::deck_controller::new_deck`], which owns the other ends.
@@ -200,6 +211,11 @@ impl<const DECKS: usize> Tray<DECKS> {
 
     /// Start decoding a track, or queue it if one is already being decoded.
     fn prepare_record(&mut self, track: TrackRef) {
+        if self.state.holds(&track.path) {
+            log::debug!("already in the tray: {}", track.path);
+            return;
+        }
+
         if let TrayState::Preparing {
             track: current,
             since,
@@ -414,10 +430,13 @@ pub fn start<const DECKS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card_reader::{CardResolver, ResolveError, stage_scan};
+    use crate::input_event::{AppEvent, InputEvent};
     use crate::record::{INanos, UNanos};
     use atomic_float::AtomicF64;
     use crossbeam::atomic::AtomicCell;
     use crossbeam::channel::bounded;
+    use localdeck_qr_scanner::ScanEvent;
 
     fn track(path: &str) -> TrackRef {
         TrackRef {
@@ -588,5 +607,73 @@ mod tests {
 
         tray.handle_loaded_record(finished("only.flac"));
         assert_eq!(started(&decoding), None);
+    }
+
+    /// A library that answers every card with the same track.
+    struct OneTrack(&'static str);
+
+    impl CardResolver for OneTrack {
+        fn resolve(&mut self, _card_id: &str) -> Result<TrackRef, ResolveError> {
+            Ok(track(self.0))
+        }
+    }
+
+    /// Standing in for a decode that produced a record.
+    fn decoded(path: &str) -> LoadedRecord {
+        LoadedRecord {
+            track: track(path),
+            result: Ok((
+                Arc::new(Record::new(Vec::new(), Interpolator::linear())),
+                RecordInfo {
+                    track: track(path),
+                    duration: UNanos(1_000_000_000),
+                    envelope: Arc::new([0.; envelope::BUCKETS]),
+                },
+            )),
+        }
+    }
+
+    /// The card goes in front of the gun, and whatever that produces is carried
+    /// to the tray the way the dispatcher carries it.
+    #[test]
+    fn a_card_rescanned_after_a_drop_comes_back_to_the_tray() {
+        let (mut tray, decoding) = tray_and_loader();
+        let (events, scanned) = bounded(4);
+        let published = Arc::clone(&tray.published);
+        let mut library = OneTrack("/music/track.flac");
+        let notices = Notices::new();
+        let mut last = None;
+
+        let mut scan = |tray: &mut Tray<0>| {
+            let _ = stage_scan(
+                ScanEvent::Scan("card-a".to_string()),
+                &mut last,
+                &mut library,
+                &events,
+                &published,
+                &notices,
+            );
+
+            for event in scanned.try_iter() {
+                if let InputEvent::App(AppEvent::PrepareRecord(track)) = event {
+                    tray.handle_command(TrayCommand::PrepareRecord(track));
+                }
+            }
+        };
+
+        scan(&mut tray);
+        assert_eq!(started(&decoding).as_deref(), Some("/music/track.flac"));
+        tray.handle_loaded_record(decoded("/music/track.flac"));
+
+        tray.handle_command(TrayCommand::PrepareRecord(track("/music/dropped.flac")));
+        assert_eq!(started(&decoding).as_deref(), Some("/music/dropped.flac"));
+        tray.handle_loaded_record(decoded("/music/dropped.flac"));
+
+        scan(&mut tray);
+        assert_eq!(
+            started(&decoding).as_deref(),
+            Some("/music/track.flac"),
+            "the rescanned card never came back to the tray"
+        );
     }
 }

@@ -1,10 +1,9 @@
-//! Staging for the QR gun, so a scan is pulled rather than pushed.
+//! Draining the QR gun into the record tray.
 //!
 //! The gun may re-read the same card due to a shift in lighting / angle / etc.
-//! To prevent re-loads of the same tracks, the scans are absorbed here and the
-//! newest one is handed over only when something asks.
-//!
-//! A gun that has failed serves nothing.
+//! A re-read is skipped while the tray still holds what that card resolved to,
+//! which is what keeps a card lying in front of the lens from reloading itself.
+//! Once the tray holds something else, the card is looked up again.
 
 use std::{
     fmt,
@@ -26,28 +25,18 @@ use localdeck_qr_scanner::{
 use crate::input_event::{AppEvent, InputEvent};
 use crate::notices::Notices;
 use crate::record::TrackRef;
+use crate::tray::TrayState;
 
 /// How long the staging thread blocks before checking whether the app is stopping.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone)]
-pub struct ScannedCard {
+/// The last card that reached the tray, and the track it resolved to. The path
+/// is what the tray can be asked about; the library is never asked twice for it.
+#[derive(Debug)]
+pub(crate) struct Scanned {
     /// exactly what the gun read, unparsed
-    pub payload: String,
-    pub outcome: Outcome,
-}
-
-/// How far a scanned card got towards being playable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// The lookup is running. Published before it starts, so the gun re-reading
-    /// the same card meanwhile is discarded.
-    Resolving,
-    /// Handed to the tray. What happens to it from there is the tray's to report.
-    SentToTray,
-    /// The library has no such card.
-    Unknown,
-    Failed(String),
+    payload: String,
+    path: String,
 }
 
 /// A card's track, if the library has one.
@@ -79,20 +68,6 @@ impl fmt::Display for ScannerFault {
     }
 }
 
-/// What the reader will serve, shaped so a caller cannot reach a card without
-/// having considered a dead gun.
-///
-/// A fault hides the card: a gun that has stopped working may have missed a card
-/// being put down, so the last scan is no longer known to be the one in the DJ's
-/// hand.
-#[derive(Debug, Clone)]
-pub enum Staged {
-    Card(ScannedCard),
-    /// The gun is answering and has read nothing yet.
-    Empty,
-    Unavailable(ScannerFault),
-}
-
 /// Owns the gun and the thread draining it.
 pub struct CardReader {
     scanner: QrScanner,
@@ -107,14 +82,13 @@ pub fn start(
     shutdown: Arc<AtomicBool>,
     resolver: Box<dyn CardResolver>,
     tracks: Sender<InputEvent>,
+    tray: Arc<RwLock<TrayState>>,
     notices: Notices,
 ) -> Result<CardReader, PortOpenError> {
     let (events, scanner) = start_qr_scanner()?;
-    let staged = Arc::new(RwLock::new(Staged::Empty));
 
-    let staging = std::thread::spawn(move || {
-        stage_scans(events, staged, shutdown, resolver, tracks, notices)
-    });
+    let staging =
+        std::thread::spawn(move || stage_scans(events, shutdown, resolver, tracks, tray, notices));
 
     Ok(CardReader { scanner, staging })
 }
@@ -130,19 +104,31 @@ impl CardReader {
     }
 }
 
-/// Keeps the newest scan, discarding everything the gun read before it.
+/// Sends each card the gun reads to the tray, skipping the re-reads of the one
+/// already there.
 fn stage_scans(
     events: Receiver<ScanEvent>,
-    staged: Arc<RwLock<Staged>>,
     shutdown: Arc<AtomicBool>,
     mut resolver: Box<dyn CardResolver>,
     tracks: Sender<InputEvent>,
+    tray: Arc<RwLock<TrayState>>,
     notices: Notices,
 ) {
+    let mut last = None;
+
     while !shutdown.load(Ordering::Relaxed) {
         match events.recv_timeout(POLL_INTERVAL) {
             Ok(event) => {
-                if stage_scan(event, &staged, resolver.as_mut(), &tracks, &notices).is_break() {
+                if stage_scan(
+                    event,
+                    &mut last,
+                    resolver.as_mut(),
+                    &tracks,
+                    &tray,
+                    &notices,
+                )
+                .is_break()
+                {
                     break;
                 }
             }
@@ -152,7 +138,7 @@ fn stage_scans(
             Err(RecvTimeoutError::Disconnected) => {
                 if !shutdown.load(Ordering::Relaxed) {
                     let fault = ScannerFault::Faulted("scanner thread stopped".to_string());
-                    raise(&staged, &notices, fault);
+                    raise(&notices, fault);
                 }
                 break;
             }
@@ -164,118 +150,101 @@ fn stage_scans(
 
 /// Applies one message from the gun and says whether to keep reading. A fault
 /// ends the loop, because the gun's own thread exits after reporting one.
-fn stage_scan(
+pub(crate) fn stage_scan(
     event: ScanEvent,
-    staged: &RwLock<Staged>,
+    last: &mut Option<Scanned>,
     resolver: &mut dyn CardResolver,
     tracks: &Sender<InputEvent>,
+    tray: &RwLock<TrayState>,
     notices: &Notices,
 ) -> ControlFlow<()> {
     let payload = match event {
         ScanEvent::Scan(payload) => payload,
         ScanEvent::Unreadable(why) => {
-            forget_the_card(staged, notices, &why);
+            log::warn!("unreadable scan: {why}");
+            notices.warn("Could not read that card, scan it again");
             return ControlFlow::Continue(());
         }
         ScanEvent::Stopped(error) => {
-            raise(staged, notices, fault_of(error));
+            raise(notices, fault_of(error));
             return ControlFlow::Break(());
         }
     };
 
-    if already_handled(staged, &payload) {
+    if still_in_the_tray(last, &payload, tray) {
         return ControlFlow::Continue(());
     }
 
-    log::info!("qr scan staged: {payload}");
-    publish(
-        staged,
-        Staged::Card(ScannedCard {
-            payload: payload.clone(),
-            outcome: Outcome::Resolving,
-        }),
-    );
+    log::info!("qr scan: {payload}");
 
-    let outcome = match resolver.resolve(&extract_cardid(&payload)) {
-        Ok(track) => send_to_tray(tracks, notices, track),
+    match resolver.resolve(&extract_cardid(&payload)) {
+        Ok(track) => {
+            let path = track.path.clone();
+            if send_to_tray(tracks, notices, track) {
+                *last = Some(Scanned { payload, path });
+            }
+        }
         Err(ResolveError::Unknown) => {
             log::warn!("card not in the library: {payload}");
             notices.warn(format!(
                 "Card {} is not in the library",
                 short_card(&payload)
             ));
-            Outcome::Unknown
         }
         Err(ResolveError::Failed(reason)) => {
             log::error!("cannot play card {payload}: {reason}");
             notices.error(format!("Card {}: {reason}", short_card(&payload)));
-            Outcome::Failed(reason)
         }
-    };
+    }
 
-    publish(staged, Staged::Card(ScannedCard { payload, outcome }));
     ControlFlow::Continue(())
 }
 
-/// Whether the gun re-read a card whose lookup already reached the tray or is
-/// still running.
+/// Whether this is the card whose track the tray already holds.
 ///
-/// A card the library could not answer for is looked up again, so repairing the
+/// A card the library could not answer for never gets here, so repairing the
 /// library and scanning the card again plays it.
-fn already_handled(staged: &RwLock<Staged>, payload: &str) -> bool {
-    let Ok(slot) = staged.read() else {
-        log::error!("cannot read the staged card, lock poisoned");
+fn still_in_the_tray(last: &Option<Scanned>, payload: &str, tray: &RwLock<TrayState>) -> bool {
+    let Some(last) = last else {
         return false;
     };
 
-    match &*slot {
-        Staged::Card(card) if card.payload == payload => {
-            matches!(card.outcome, Outcome::Resolving | Outcome::SentToTray)
+    if last.payload != payload {
+        return false;
+    }
+
+    match tray.read() {
+        Ok(tray) => tray.holds(&last.path),
+        Err(_) => {
+            log::error!("cannot read the tray state, lock poisoned");
+            false
         }
-        _ => false,
     }
 }
 
-fn send_to_tray(tracks: &Sender<InputEvent>, notices: &Notices, track: TrackRef) -> Outcome {
+/// Whether the track is on its way to the tray.
+fn send_to_tray(tracks: &Sender<InputEvent>, notices: &Notices, track: TrackRef) -> bool {
     log::info!("card resolved to {}", track.path);
 
     match tracks.try_send(InputEvent::App(AppEvent::PrepareRecord(track))) {
-        Ok(()) => Outcome::SentToTray,
+        Ok(()) => true,
         Err(e) => {
             log::error!("cannot reach the record tray: {e}");
             notices.error(format!("Cannot reach the record tray: {e}"));
-            Outcome::Failed(format!("cannot reach the record tray: {e}"))
+            false
         }
     }
-}
-
-/// Drops whatever is staged, because a card the gun could not read is still a
-/// card put down: what is staged is no longer known to be the one in the DJ's
-/// hand.
-fn forget_the_card(staged: &RwLock<Staged>, notices: &Notices, why: &str) {
-    log::warn!("unreadable scan: {why}");
-    notices.warn("Could not read that card, scan it again");
-    publish(staged, Staged::Empty);
 }
 
 /// The gun does not come back within a run - the staging loop ends on a fault -
 /// so the notice stands for the rest of the session.
-fn raise(staged: &RwLock<Staged>, notices: &Notices, fault: ScannerFault) {
+fn raise(notices: &Notices, fault: ScannerFault) {
     log::error!("qr scanner unusable: {fault}");
 
     notices.standing(match &fault {
         ScannerFault::Disconnected(reason) => format!("QR scanner disconnected: {reason}"),
         ScannerFault::Faulted(reason) => format!("QR scanner stopped working: {reason}"),
     });
-
-    publish(staged, Staged::Unavailable(fault));
-}
-
-fn publish(staged: &RwLock<Staged>, value: Staged) {
-    match staged.write() {
-        Ok(mut slot) => *slot = value,
-        Err(_) => log::error!("cannot update the staged card, lock poisoned"),
-    }
 }
 
 /// Separates a gun that has left the bus from one that is still there and
@@ -311,6 +280,7 @@ fn short_card(payload: &str) -> String {
 mod tests {
     use super::*;
     use crossbeam::channel::bounded;
+    use std::time::Instant;
 
     /// Answers every card with the same track, and counts how often it was asked.
     struct Library {
@@ -368,29 +338,49 @@ mod tests {
         }
     }
 
-    /// One run of the staging logic: no port, no threads, no database. Reports
-    /// what the reader ends up serving, what reached the tray, and how many
-    /// lookups it took to get there.
+    /// A tray holding this track, which is all the reader asks it.
+    fn holding(path: &str) -> TrayState {
+        TrayState::Preparing {
+            track: TrackRef {
+                path: path.to_string(),
+                meta: None,
+            },
+            since: Instant::now(),
+            queued: None,
+        }
+    }
+
+    /// One run of the staging logic: no port, no threads, no database. The tray
+    /// takes whatever it is sent, the way the real one does.
     fn run(events: Vec<ScanEvent>, mut library: Library) -> Run {
-        let staged = Arc::new(RwLock::new(Staged::Empty));
-        let (tracks, prepared) = bounded(16);
+        let (tracks, sent) = bounded(16);
+        let tray = RwLock::new(TrayState::Empty);
         let notices = Notices::new();
+        let mut last = None;
+        let mut prepared = 0;
 
         for event in events {
-            if stage_scan(event, &staged, &mut library, &tracks, &notices).is_break() {
+            let flow = stage_scan(event, &mut last, &mut library, &tracks, &tray, &notices);
+
+            for event in sent.try_iter() {
+                if let InputEvent::App(AppEvent::PrepareRecord(track)) = event {
+                    prepared += 1;
+                    *tray.write().expect("tray lock") = holding(&track.path);
+                }
+            }
+
+            if flow.is_break() {
                 break;
             }
         }
 
         Run {
-            staged: staged.read().expect("staged lock").clone(),
-            prepared: prepared.try_iter().count(),
+            prepared,
             lookups: library.lookups,
         }
     }
 
     struct Run {
-        staged: Staged,
         /// `PrepareRecord` events that reached the tray.
         prepared: usize,
         lookups: usize,
@@ -412,17 +402,6 @@ mod tests {
         }
     }
 
-    fn card_of(staged: Staged) -> ScannedCard {
-        match staged {
-            Staged::Card(card) => card,
-            other => panic!("expected a staged card, got {other:?}"),
-        }
-    }
-
-    fn payload_of(staged: Staged) -> String {
-        card_of(staged).payload
-    }
-
     /// The whole point of the module: a card left in front of the gun is read
     /// over and over, and must be looked up and sent to the tray exactly once.
     #[test]
@@ -435,7 +414,36 @@ mod tests {
             run.prepared, 1,
             "the track was sent to the tray more than once"
         );
-        assert_eq!(payload_of(run.staged), "1701");
+    }
+
+    /// The tray is what the skipping hangs on, so a card whose track has been
+    /// replaced is a card to look up again.
+    #[test]
+    fn a_card_is_looked_up_again_once_its_track_leaves_the_tray() {
+        let mut library = Library::holding_everything();
+        let (tracks, sent) = bounded(16);
+        let tray = RwLock::new(TrayState::Empty);
+        let notices = Notices::new();
+        let mut last = None;
+
+        let mut present = |library: &mut Library, tray: &RwLock<TrayState>| {
+            let _ = stage_scan(scan("1701"), &mut last, library, &tracks, tray, &notices);
+        };
+
+        present(&mut library, &tray);
+        *tray.write().expect("tray lock") = holding("/music/track.flac");
+
+        present(&mut library, &tray);
+        assert_eq!(
+            library.lookups, 1,
+            "the card in the tray was looked up again"
+        );
+
+        *tray.write().expect("tray lock") = holding("/music/dropped.flac");
+
+        present(&mut library, &tray);
+        assert_eq!(library.lookups, 2, "the card never came back");
+        assert_eq!(sent.try_iter().count(), 2);
     }
 
     #[test]
@@ -445,7 +453,6 @@ mod tests {
 
         assert_eq!(run.lookups, 2);
         assert_eq!(run.prepared, 2);
-        assert_eq!(payload_of(run.staged), "42");
     }
 
     /// Anything with a QR code on it can end up in front of the gun, so a card
@@ -455,7 +462,6 @@ mod tests {
         let run = run(vec![scan("a wifi code")], Library::holding_nothing());
 
         assert_eq!(run.prepared, 0, "an unknown card was sent to the tray");
-        assert_eq!(card_of(run.staged).outcome, Outcome::Unknown);
     }
 
     /// The card is put in front of the gun again once its file is in the
@@ -469,7 +475,6 @@ mod tests {
 
         assert_eq!(run.lookups, 2, "the library was never asked again");
         assert_eq!(run.prepared, 1, "the repaired track never reached the tray");
-        assert_eq!(card_of(run.staged).outcome, Outcome::SentToTray);
     }
 
     #[test]
@@ -482,54 +487,19 @@ mod tests {
         assert_eq!(run.lookups, 2);
     }
 
+    /// The gun's thread exits on a fault, so nothing it says afterwards is read.
     #[test]
-    fn a_resolved_card_reports_reaching_the_tray() {
-        let run = run(vec![scan("1701")], Library::holding_everything());
-        assert_eq!(card_of(run.staged).outcome, Outcome::SentToTray);
-    }
-
-    /// A card put down that the gun never read must not serve whatever was
-    /// scanned before it. Serving the older card is the failure that plays the
-    /// wrong track.
-    #[test]
-    fn a_fault_serves_nothing_rather_than_the_last_card() {
+    fn a_fault_ends_the_reading() {
         let run = run(
             vec![
                 scan("1701"),
                 ScanEvent::Stopped(scanner_stopped(ErrorKind::BrokenPipe)),
+                scan("42"),
             ],
             Library::holding_everything(),
         );
 
-        assert!(
-            matches!(run.staged, Staged::Unavailable(_)),
-            "a broken scanner offered {:?}",
-            run.staged
-        );
-    }
-
-    #[test]
-    fn nothing_is_staged_before_the_first_scan() {
-        assert!(matches!(
-            run(vec![], Library::holding_everything()).staged,
-            Staged::Empty
-        ));
-    }
-
-    /// A card the gun could not make out was still a card put down. Serving the
-    /// one before it is how the wrong track gets played.
-    #[test]
-    fn an_unreadable_scan_clears_the_card_without_killing_the_gun() {
-        let run = run(
-            vec![scan("1701"), unreadable()],
-            Library::holding_everything(),
-        );
-
-        assert!(
-            matches!(run.staged, Staged::Empty),
-            "an unreadable scan left {:?} staged",
-            run.staged
-        );
+        assert_eq!(run.prepared, 1, "a card was read after the gun stopped");
     }
 
     /// The gun is still reading, so the next card must go through as normal.
@@ -541,7 +511,6 @@ mod tests {
         );
 
         assert_eq!(run.prepared, 1, "the card after a bad scan never played");
-        assert_eq!(payload_of(run.staged), "42");
     }
 
     /// The TUI says which of the two happened, so they must not collapse.
