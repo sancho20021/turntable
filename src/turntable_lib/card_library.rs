@@ -10,8 +10,8 @@ use localdeck_storage::{
 };
 
 use crate::{
-    card_reader::{CardResolver, ResolveError},
     record::{TrackMeta, TrackRef},
+    track_lookup::{CardResolver, ResolveError},
 };
 
 pub struct Library {

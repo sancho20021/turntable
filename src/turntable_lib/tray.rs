@@ -430,9 +430,9 @@ pub fn start<const DECKS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::card_reader::{CardResolver, ResolveError, stage_scan};
     use crate::input_event::{AppEvent, InputEvent};
     use crate::record::{INanos, UNanos};
+    use crate::track_lookup::{CardResolver, ResolveError, TrackLookup};
     use atomic_float::AtomicF64;
     use crossbeam::atomic::AtomicCell;
     use crossbeam::channel::bounded;
@@ -639,20 +639,15 @@ mod tests {
     fn a_card_rescanned_after_a_drop_comes_back_to_the_tray() {
         let (mut tray, decoding) = tray_and_loader();
         let (events, scanned) = bounded(4);
-        let published = Arc::clone(&tray.published);
-        let mut library = OneTrack("/music/track.flac");
-        let notices = Notices::new();
-        let mut last = None;
+        let mut lookup = TrackLookup::new(
+            OneTrack("/music/track.flac"),
+            events,
+            Arc::clone(&tray.published),
+            Notices::new(),
+        );
 
         let mut scan = |tray: &mut Tray<0>| {
-            let _ = stage_scan(
-                ScanEvent::Scan("card-a".to_string()),
-                &mut last,
-                &mut library,
-                &events,
-                &published,
-                &notices,
-            );
+            let _ = lookup.scanned(ScanEvent::Scan("card-a".to_string()));
 
             for event in scanned.try_iter() {
                 if let InputEvent::App(AppEvent::PrepareRecord(track)) = event {

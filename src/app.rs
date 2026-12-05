@@ -16,6 +16,7 @@ use cpal::{
 };
 use crossbeam::channel::{Receiver, Sender, bounded};
 
+use localdeck_qr_scanner::{QrScanner, ScanEvent};
 use localdeck_storage::operations::Storage;
 
 use crate::InputKind;
@@ -27,7 +28,6 @@ use turntable_lib::sdl_input::SdlInputMapper;
 use turntable_lib::{
     audio_health::{self, AudioHealth, HealthRecorder},
     card_library::Library,
-    card_reader::{self, CardReader},
     deck_controller::{self, DeckController, DeckId},
     decoder::SAMPLE_RATE,
     input_event::{AppEvent, DeckEvent, InputEvent},
@@ -39,7 +39,7 @@ use turntable_lib::{
     ratatui::spawn_tui_thread,
     recorder::{self, RecorderCommand, RecorderConfig},
     samples_poller::{DeckRouting, SamplesPoller},
-    telemetry,
+    telemetry, track_lookup,
     tray::{self, TrayCommand, TrayState},
     utils::{log_try_send, unzip_array4},
 };
@@ -60,6 +60,8 @@ pub struct Options<'a> {
     pub buffer_frames_n: u32,
     /// nudge / pitch bend responsiveness factor, applied to whichever input is in use
     pub nudge_responsiveness: f64,
+    /// whether this run opens the card library at all
+    pub cards: bool,
     /// whether this run uses the QR scanner
     pub qr: QrMode,
     /// localdeck config naming the card library, else `$LOCALDECK_CONFIG`
@@ -200,27 +202,17 @@ fn run_app<const DECKS: usize>(
     let (events_snd, events_rcv) = bounded(EVENT_QUEUE_LEN);
 
     // Opened before the decks and the stream, so a run that cannot have the
-    // scanner it needs fails with nothing yet to unwind.
-    let card_reader = match options.qr {
-        QrMode::Off => None,
-
-        QrMode::Auto if !localdeck_qr_scanner::is_connected() => {
-            let message = "No QR scanner connected; running without it. Pass --qr to require one.";
-            log::info!("{message}");
-            notices.warn(message);
-            None
-        }
-
-        // A gun on the bus is the intent to use it, so from here Auto is as
-        // strict as Require: it is plugged in, it has to work.
-        QrMode::Auto | QrMode::Require => Some(start_card_reader(
-            &shutdown,
-            options,
+    // library or scanner it needs fails with nothing yet to unwind.
+    let cards = options.cards.then(|| {
+        track_lookup::start(
+            open_library(options.cards_config),
+            open_gun(options.qr, &notices),
             events_snd.clone(),
             Arc::clone(&tray_state),
             notices.clone(),
-        )),
-    };
+            Arc::clone(&shutdown),
+        )
+    });
 
     if options.buffer_frames_n < DEFAULT_BUFFER_FRAMES {
         let message = format!(
@@ -328,6 +320,7 @@ fn run_app<const DECKS: usize>(
         events_rcv,
         controllers,
         tray_snd.clone(),
+        cards.as_ref().map(|cards| cards.requests.clone()),
         recorder.as_ref().map(|recorder| recorder.commands.clone()),
         notices.clone(),
         Arc::clone(&shutdown),
@@ -385,8 +378,8 @@ fn run_app<const DECKS: usize>(
     }
 
     // Late, because closing the port waits out the scanner's read timeout.
-    if let Some(card_reader) = card_reader {
-        card_reader.stop();
+    if let Some(cards) = cards {
+        cards.stop();
     }
 
     // Joined last of the workers: it reports the session totals on the way out.
@@ -406,31 +399,31 @@ fn run_app<const DECKS: usize>(
     telemetry::save_traces_to_file(tracers, "trace.csv").expect("Failed to save telemetry");
 }
 
-fn start_card_reader(
-    shutdown: &Arc<AtomicBool>,
-    options: &Options,
-    events: Sender<InputEvent>,
-    tray_state: Arc<RwLock<TrayState>>,
-    notices: Notices,
-) -> CardReader {
-    let library = open_library(options.cards_config);
+/// The gun's scans and its handle, for a run that uses one.
+fn open_gun(mode: QrMode, notices: &Notices) -> Option<(Receiver<ScanEvent>, QrScanner)> {
+    match mode {
+        QrMode::Off => None,
 
-    match card_reader::start(
-        Arc::clone(shutdown),
-        Box::new(library),
-        events,
-        tray_state,
-        notices,
-    ) {
-        Ok(reader) => reader,
-        Err(e) => {
-            eprintln!(
-                "Cannot start the QR scanner on {}: {e}\n\
-                 Fix the scanner, or pass --no-qr to run without it.",
-                localdeck_qr_scanner::LINUX_PORT_NAME
-            );
-            std::process::exit(1);
+        QrMode::Auto if !localdeck_qr_scanner::is_connected() => {
+            let message = "No QR scanner connected; running without it. Pass --qr to require one.";
+            log::info!("{message}");
+            notices.warn(message);
+            None
         }
+
+        // A gun on the bus is the intent to use it, so from here Auto is as
+        // strict as Require: it is plugged in, it has to work.
+        QrMode::Auto | QrMode::Require => match localdeck_qr_scanner::start_qr_scanner() {
+            Ok(gun) => Some(gun),
+            Err(e) => {
+                eprintln!(
+                    "Cannot start the QR scanner on {}: {e}\n\
+                     Fix the scanner, or pass --no-qr to run without it.",
+                    localdeck_qr_scanner::LINUX_PORT_NAME
+                );
+                std::process::exit(1);
+            }
+        },
     }
 }
 
@@ -439,7 +432,7 @@ fn open_library(config_path: Option<&Path>) -> Library {
         eprintln!(
             "{problem}\n\
              Point --cards-config at localdeck's config.toml, set LOCALDECK_CONFIG, \
-             check the library's drive is mounted, or pass --no-qr to run without cards."
+             check the library's drive is mounted, or pass --no-cards to run without cards."
         );
         std::process::exit(1);
     };
@@ -546,6 +539,7 @@ fn spawn_dispatcher<const DECKS: usize>(
     events: Receiver<InputEvent>,
     mut controllers: [DeckController; DECKS],
     tray: Sender<TrayCommand>,
+    lookup: Option<Sender<String>>,
     recorder: Option<Sender<RecorderCommand>>,
     notices: Notices,
     shutdown: Arc<AtomicBool>,
@@ -569,6 +563,11 @@ fn spawn_dispatcher<const DECKS: usize>(
                 InputEvent::App(AppEvent::PrepareRecord(track)) => {
                     log_try_send(&tray, TrayCommand::PrepareRecord(track), "prepare record")
                 }
+
+                InputEvent::App(AppEvent::TrackRequested(id)) => match &lookup {
+                    Some(lookup) => log_try_send(lookup, id, "look up a track"),
+                    None => notices.warn("No card library in this run"),
+                },
 
                 InputEvent::App(AppEvent::ToggleRecording) => match &recorder {
                     Some(recorder) => {

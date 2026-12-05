@@ -3,7 +3,6 @@ compile_error!("turntable runs on Linux only");
 
 pub mod audio_health;
 pub mod card_library;
-pub mod card_reader;
 pub mod clock_sync;
 pub mod deck_controller;
 pub mod decoder;
@@ -24,6 +23,7 @@ pub mod samples_poller;
 pub mod sdl_input;
 pub mod stereo_frame;
 pub mod telemetry;
+pub mod track_lookup;
 pub mod tray;
 pub mod utils;
 pub mod virtual_platter;

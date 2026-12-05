@@ -104,6 +104,11 @@ enum Commands {
         #[arg(long)]
         no_qr: bool,
 
+        /// Run without the card library: no scanning, no typed track ids, only
+        /// tracks dropped on the terminal
+        #[arg(long, conflicts_with = "qr")]
+        no_cards: bool,
+
         /// localdeck config naming the card library. Defaults to $LOCALDECK_CONFIG
         #[arg(long)]
         cards_config: Option<PathBuf>,
@@ -258,6 +263,7 @@ fn main() {
             nudge,
             qr,
             no_qr,
+            no_cards,
             cards_config,
             recording_source,
             recordings_dir,
@@ -283,8 +289,9 @@ fn main() {
                 sensitivity: *sensitivity,
                 buffer_frames_n: *buffer,
                 nudge_responsiveness: *nudge,
+                cards: !*no_cards,
                 cards_config: cards_config.as_deref(),
-                qr: match (*qr, *no_qr) {
+                qr: match (*qr, *no_qr || *no_cards) {
                     (true, _) => QrMode::Require,
                     (_, true) => QrMode::Off,
                     _ => QrMode::Auto,
