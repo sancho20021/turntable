@@ -2,11 +2,11 @@
 //!
 //! The terminal is an input source as well as a display: dropping a file on it
 //! makes the terminal paste the path, which arrives here as a
-//! [`TermEvent::Paste`] and leaves as an [`AppEvent::PrepareRecord`]. Keys are
-//! ignored, because the keyboard belongs to the SDL window - except Ctrl-C,
-//! which raw mode never turns into SIGINT, so without it there would be no way
-//! out of a run with no SDL window, and Ctrl-R, which starts and stops
-//! recording the set.
+//! [`TermEvent::Paste`] and leaves as an [`AppEvent::PrepareRecord`]. Typed
+//! characters collect into a card or track id, and Enter sends it as an
+//! [`AppEvent::TrackRequested`]. Ctrl-C quits, since raw mode never turns it
+//! into SIGINT and a run with no SDL window has no other way out. Ctrl-R starts
+//! and stops recording the set.
 
 use ratatui::{
     Frame,
@@ -118,6 +118,8 @@ pub fn spawn_tui_thread<const DECKS: usize>(
         // before a dropped file is noticed.
         let tick_rate = Duration::from_millis(66); // ~15 FPS
 
+        let mut typed = String::new();
+
         while !shutdown.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
 
@@ -138,6 +140,7 @@ pub fn spawn_tui_thread<const DECKS: usize>(
                         &platters,
                         current_active,
                         tray,
+                        &typed,
                         notice,
                         recording,
                     );
@@ -150,7 +153,7 @@ pub fn spawn_tui_thread<const DECKS: usize>(
                 .saturating_sub(frame_start.elapsed())
                 .max(Duration::from_millis(1));
 
-            match poll_terminal(remaining) {
+            match poll_terminal(remaining, &mut typed) {
                 Ok(input_events) => {
                     for event in input_events {
                         if events.send(event).is_err() {
@@ -173,7 +176,7 @@ pub fn spawn_tui_thread<const DECKS: usize>(
 
 /// Waits up to `timeout` for terminal input, then drains whatever else is
 /// already queued. Terminal events we have no use for are dropped.
-fn poll_terminal(timeout: Duration) -> std::io::Result<Vec<InputEvent>> {
+fn poll_terminal(timeout: Duration, typed: &mut String) -> std::io::Result<Vec<InputEvent>> {
     let mut input_events = Vec::new();
 
     if !event::poll(timeout)? {
@@ -181,7 +184,7 @@ fn poll_terminal(timeout: Duration) -> std::io::Result<Vec<InputEvent>> {
     }
 
     loop {
-        if let Some(event) = to_input_event(event::read()?) {
+        if let Some(event) = to_input_event(event::read()?, typed) {
             input_events.push(event);
         }
         if !event::poll(Duration::ZERO)? {
@@ -190,7 +193,8 @@ fn poll_terminal(timeout: Duration) -> std::io::Result<Vec<InputEvent>> {
     }
 }
 
-fn to_input_event(event: TermEvent) -> Option<InputEvent> {
+/// `typed` is the id being typed, which the keys that are not commands edit.
+fn to_input_event(event: TermEvent, typed: &mut String) -> Option<InputEvent> {
     match event {
         // A file dropped on the terminal arrives as a paste of its path.
         TermEvent::Paste(text) => {
@@ -215,7 +219,26 @@ fn to_input_event(event: TermEvent) -> Option<InputEvent> {
             Some(InputEvent::App(AppEvent::ToggleRecording))
         }
 
-        // the keyboard belongs to the SDL window
+        TermEvent::Key(key) => match key.code {
+            KeyCode::Char(c)
+                if !c.is_whitespace()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                typed.push(c);
+                None
+            }
+            KeyCode::Backspace => {
+                typed.pop();
+                None
+            }
+            KeyCode::Enter if !typed.is_empty() => Some(InputEvent::App(AppEvent::TrackRequested(
+                std::mem::take(typed),
+            ))),
+            _ => None,
+        },
+
         _ => None,
     }
 }
@@ -270,7 +293,18 @@ fn spinner(elapsed: Duration) -> char {
 }
 
 /// One line describing what is in the tray, and how it should be coloured.
-fn tray_line(tray: Option<TrayState>, active_deck_idx: Option<usize>) -> (String, Style) {
+fn tray_line(
+    tray: Option<TrayState>,
+    typed: &str,
+    active_deck_idx: Option<usize>,
+) -> (String, Style) {
+    if !typed.is_empty() {
+        return (
+            format!("›  {typed}▌   Enter: look up"),
+            Style::default().fg(CAUTION),
+        );
+    }
+
     let Some(tray) = tray else {
         return (
             "tray state unavailable, lock poisoned (tray thread may be dead)".to_string(),
@@ -280,7 +314,8 @@ fn tray_line(tray: Option<TrayState>, active_deck_idx: Option<usize>) -> (String
 
     match tray {
         TrayState::Empty => (
-            "·  empty      scan a card, or drop a track onto this window".to_string(),
+            "·  empty      scan a card, type a track id, or drop a track onto this window"
+                .to_string(),
             Style::default().fg(CHROME),
         ),
 
@@ -443,6 +478,7 @@ fn render_tui<const DECKS: usize>(
     platters: &[ReadablePlatter; DECKS],
     active_deck_idx: Option<usize>,
     tray: Option<TrayState>,
+    typed: &str,
     notice: Option<Notice>,
     recording: Option<RecorderState>,
 ) {
@@ -563,7 +599,7 @@ fn render_tui<const DECKS: usize>(
         })
         .split(chunks[2]);
 
-    let (tray_text, tray_style) = tray_line(tray, active_deck_idx);
+    let (tray_text, tray_style) = tray_line(tray, typed, active_deck_idx);
     let tray_widget = Paragraph::new(tray_text)
         .style(tray_style)
         .block(panel(" Record Tray "));
@@ -642,14 +678,57 @@ mod tests {
         }
     }
 
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
+        TermEvent::Key(KeyEvent::new(code, modifiers))
+    }
+
     #[test]
-    fn ctrl_r_toggles_recording_and_r_alone_does_nothing() {
-        let key = |modifiers| TermEvent::Key(KeyEvent::new(KeyCode::Char('r'), modifiers));
+    fn ctrl_r_toggles_recording_and_r_alone_is_typed() {
+        let mut typed = String::new();
+
         assert!(matches!(
-            to_input_event(key(KeyModifiers::CONTROL)),
+            to_input_event(press(KeyCode::Char('r'), KeyModifiers::CONTROL), &mut typed),
             Some(InputEvent::App(AppEvent::ToggleRecording))
         ));
-        assert!(to_input_event(key(KeyModifiers::NONE)).is_none());
+        assert!(typed.is_empty());
+
+        assert!(
+            to_input_event(press(KeyCode::Char('r'), KeyModifiers::NONE), &mut typed).is_none()
+        );
+        assert_eq!(typed, "r");
+    }
+
+    #[test]
+    fn a_typed_id_is_requested_on_enter() {
+        let mut typed = String::new();
+
+        for key in ['5', '8', '7'] {
+            assert!(
+                to_input_event(press(KeyCode::Char(key), KeyModifiers::NONE), &mut typed).is_none()
+            );
+        }
+        to_input_event(press(KeyCode::Backspace, KeyModifiers::NONE), &mut typed);
+
+        assert!(matches!(
+            to_input_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut typed),
+            Some(InputEvent::App(AppEvent::TrackRequested(id))) if id == "58"
+        ));
+        assert!(typed.is_empty(), "the id stayed after it was sent");
+    }
+
+    /// Quitting must not depend on what has been typed, and an empty Enter has
+    /// nothing to look up.
+    #[test]
+    fn ctrl_c_quits_mid_id_and_an_empty_enter_sends_nothing() {
+        let mut typed = "5".to_string();
+
+        assert!(matches!(
+            to_input_event(press(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut typed),
+            Some(InputEvent::App(AppEvent::Quit))
+        ));
+
+        typed.clear();
+        assert!(to_input_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut typed).is_none());
     }
 
     #[test]
