@@ -319,7 +319,11 @@ fn tray_line(
             Style::default().fg(CHROME),
         ),
 
-        TrayState::Preparing { since, queued, .. } => {
+        TrayState::Preparing {
+            track,
+            since,
+            queued,
+        } => {
             let elapsed = since.elapsed();
             let next = match &queued {
                 Some(_) => "   +1 queued",
@@ -327,27 +331,28 @@ fn tray_line(
             };
             (
                 format!(
-                    "{}  preparing  {:.1}s{next}",
+                    "{}  preparing  {}  {:.1}s{next}",
                     spinner(elapsed),
+                    track_label(&track),
                     elapsed.as_secs_f64(),
                 ),
                 Style::default().fg(CAUTION),
             )
         }
 
-        TrayState::Ready { .. } => {
+        TrayState::Ready { info } => {
             let hint = match active_deck_idx {
                 Some(idx) => format!("Enter → load on Deck {}", idx + 1),
                 None => "press LOAD on a deck".to_string(),
             };
             (
-                format!("●  ready      {hint}"),
+                format!("●  ready      {}   {hint}", track_label(&info.track)),
                 Style::default().fg(LIT).add_modifier(Modifier::BOLD),
             )
         }
 
-        TrayState::Failed { error, .. } => (
-            format!("✗  failed     {error}"),
+        TrayState::Failed { track, error } => (
+            format!("✗  failed     {}   {error}", track_label(&track)),
             Style::default().fg(ALARM).add_modifier(Modifier::BOLD),
         ),
     }
@@ -636,16 +641,18 @@ fn render_tui<const DECKS: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{CUE, parse_dropped_path, render_cue, to_input_event, track_label};
+    use super::{CUE, parse_dropped_path, render_cue, to_input_event, track_label, tray_line};
     use crate::deck_controller::RecordInfo;
     use crate::input_event::{AppEvent, InputEvent};
     use crate::record::{INanos, TrackMeta, TrackRef, UNanos, envelope};
+    use crate::tray::TrayState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::layout::Rect;
     use ratatui::style::Color;
     use std::sync::Arc;
+    use std::time::Instant;
 
     /// Half way through a five minute track, on a strip ten columns wide.
     #[test]
@@ -742,6 +749,40 @@ mod tests {
         };
 
         assert_eq!(track_label(&track), "Loraine James — Glitch the System");
+    }
+
+    #[test]
+    fn the_tray_names_the_track_it_holds() {
+        let track = TrackRef {
+            path: "/music/04 - untitled_master_v3.flac".to_string(),
+            meta: Some(TrackMeta {
+                artist: "Loraine James".to_string(),
+                title: "Glitch the System".to_string(),
+            }),
+        };
+        let states = [
+            TrayState::Preparing {
+                track: track.clone(),
+                since: Instant::now(),
+                queued: None,
+            },
+            TrayState::Ready {
+                info: RecordInfo {
+                    track: track.clone(),
+                    duration: UNanos(1_000_000_000),
+                    envelope: Arc::new([0.; envelope::BUCKETS]),
+                },
+            },
+            TrayState::Failed {
+                track,
+                error: "no playable file".to_string(),
+            },
+        ];
+
+        for state in states {
+            let (line, _) = tray_line(Some(state), "", Some(0));
+            assert!(line.contains("Loraine James — Glitch the System"), "{line}");
+        }
     }
 
     /// A dropped file arrives as a bare path, so its file name is what shows.
