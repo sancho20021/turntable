@@ -75,17 +75,6 @@ impl DeckState {
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
     }
-
-    /// target platter speed.
-    ///
-    /// 0 if not playing, pitch if playing
-    pub fn target_speed(&self) -> f64 {
-        if self.is_playing() {
-            self.pitch.load(Ordering::Relaxed)
-        } else {
-            0.
-        }
-    }
 }
 
 /// Deck controller that can be used to update virtual platter
@@ -357,7 +346,7 @@ mod tests {
         let (controller, driver, _audio, _slot) = new_deck(
             0,
             InputProfile::touchpad(1., 1.),
-            0.05,
+            0.5,
             tray,
             Arc::new(AtomicBool::new(false)),
             64,
@@ -441,5 +430,54 @@ mod tests {
         driver.update_platter();
 
         assert_near(controller.platter.get_playhead().record_pos, spot);
+    }
+
+    #[test]
+    fn play_starts_at_full_speed() {
+        let (mut controller, mut driver, _tray) = deck();
+        driver.update_platter();
+        press(&mut controller, DeckCommand::StartStop);
+        let start = controller.platter.get_playhead().record_pos;
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        driver.update_platter();
+
+        let moved = INanos(controller.platter.get_playhead().record_pos.0 - start.0);
+        assert_near(moved, INanos(200_000_000));
+    }
+
+    #[test]
+    fn stop_halts_on_the_spot() {
+        let (mut controller, mut driver, _tray) = deck();
+        press(&mut controller, DeckCommand::StartStop);
+        driver.update_platter();
+        press(&mut controller, DeckCommand::StartStop);
+        driver.update_platter();
+        let spot = controller.platter.get_playhead().record_pos;
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        driver.update_platter();
+
+        assert_eq!(controller.platter.get_playhead().record_pos, spot);
+    }
+
+    /// Ticks turned while stopped leave no bend behind for when play starts.
+    #[test]
+    fn a_stopped_deck_ignores_the_jog_side() {
+        let (mut controller, mut driver, _tray) = deck();
+        driver.update_platter();
+        for _ in 0..200 {
+            press(&mut controller, DeckCommand::Nudge(10));
+        }
+        driver.update_platter();
+        assert_eq!(controller.platter.get_playhead().record_pos, INanos(0));
+
+        press(&mut controller, DeckCommand::StartStop);
+        let start = controller.platter.get_playhead().record_pos;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        driver.update_platter();
+
+        let moved = INanos(controller.platter.get_playhead().record_pos.0 - start.0);
+        assert_near(moved, INanos(100_000_000));
     }
 }

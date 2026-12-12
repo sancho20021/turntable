@@ -106,6 +106,8 @@ pub struct PlatterDriver {
     platter: WritablePlatter,
     events: Receiver<PlatterEvent>,
     nudges: NudgeVelocity,
+    /// whether the deck was playing at the last update, to spot play and stop
+    was_playing: bool,
     /// for recording metrics
     pub tracer: TelemetryTrace,
     shutdown: Arc<AtomicBool>,
@@ -132,6 +134,7 @@ impl PlatterDriver {
             state,
             record_speed,
             nudges: NudgeVelocity::new(&input),
+            was_playing: false,
             input,
             platter,
             events,
@@ -149,19 +152,25 @@ impl PlatterDriver {
     }
 
     /// Calculates platter position in nanos
-    fn calculate_position(&mut self) -> PlatterSample {
-        let state = self.state.platter.load();
+    fn calculate_position(&mut self, state: PlatterState, playing: bool) -> PlatterSample {
         let now = self.platter.now();
 
         let cur_playhead = self.platter.get_playhead();
         let elapsed_nanos: f64 = (now.0 as f64 - cur_playhead.timestamp_nanos.0 as f64).max(0.);
 
         // The pitch fader drives a motor and picks up its inertia; a hand on
-        // the wheel does not, so the bend lands past the filter.
-        let speed = self
-            .record_speed
-            .advance(elapsed_nanos / 1_000_000_000., self.state.target_speed())
-            + self.nudges.bend(Instant::now());
+        // the wheel does not, so the bend lands past the filter. The filter
+        // keeps tracking the pitch while the deck is stopped, so play starts at
+        // full speed and stop halts on the spot.
+        let pitch = self.record_speed.advance(
+            elapsed_nanos / 1_000_000_000.,
+            self.state.pitch.load(Ordering::Relaxed),
+        );
+        let speed = if playing {
+            pitch + self.nudges.bend(Instant::now())
+        } else {
+            0.
+        };
 
         let sample = match state {
             PlatterState::Playing => {
@@ -170,6 +179,8 @@ impl PlatterDriver {
                 PlatterSample {
                     timestamp_nanos: now,
                     record_pos: INanos(cur_playhead.record_pos.0 + position_delta),
+                    speed,
+                    epoch: cur_playhead.epoch,
                 }
             }
             PlatterState::Scratching {
@@ -229,11 +240,12 @@ impl PlatterDriver {
 
                 // Map input movement to playhead offset
                 let position_delta = (input_delta * self.input.nanos_per_input_unit) as i64;
-                let new_sample = PlatterSample {
+                PlatterSample {
                     timestamp_nanos: now,
                     record_pos: INanos(anchor_platter.0 + position_delta),
-                };
-                new_sample
+                    speed: 0.,
+                    epoch: cur_playhead.epoch,
+                }
             }
         };
         sample
@@ -256,17 +268,24 @@ impl PlatterDriver {
                     return;
                 }
 
-                let cur_playhead = self.platter.get_playhead().record_pos;
+                let cur_playhead = self.platter.get_playhead();
                 let new_pos = INanos(match jump {
                     Jump::ToZero => 0,
                     Jump::To(pos) => pos.0,
-                    Jump::Forward => cur_playhead.0 + FF_TIME.0 as i64,
-                    Jump::Backward => cur_playhead.0 - FF_TIME.0 as i64,
+                    Jump::Forward => cur_playhead.record_pos.0 + FF_TIME.0 as i64,
+                    Jump::Backward => cur_playhead.record_pos.0 - FF_TIME.0 as i64,
                 });
-                self.platter
-                    .update_playhead(new_pos, self.platter.timestamp(now));
+                self.platter.reseat_playhead(
+                    new_pos,
+                    self.platter.timestamp(now),
+                    cur_playhead.speed,
+                );
             }
-            PlatterEvent::Nudge(ticks) => self.nudges.push(ticks, now),
+            PlatterEvent::Nudge(ticks) => {
+                if self.state.is_playing() {
+                    self.nudges.push(ticks, now)
+                }
+            }
         }
     }
 
@@ -279,9 +298,22 @@ impl PlatterDriver {
                 Err(_) => break,
             }
         }
-        let pos = self.calculate_position();
-        self.platter
-            .update_playhead(pos.record_pos, pos.timestamp_nanos);
+        let state = self.state.platter.load();
+        let playing = self.state.is_playing();
+        let sample = self.calculate_position(state, playing);
+
+        // Under a held platter the hand sets the position, so play and stop
+        // leave it continuous.
+        let transport_changed =
+            playing != self.was_playing && matches!(state, PlatterState::Playing);
+        self.was_playing = playing;
+        if transport_changed {
+            self.platter
+                .reseat_playhead(sample.record_pos, sample.timestamp_nanos, sample.speed);
+        } else {
+            self.platter
+                .update_playhead(sample.record_pos, sample.timestamp_nanos, sample.speed);
+        }
     }
 
     pub fn start(mut self) -> std::thread::JoinHandle<Self> {

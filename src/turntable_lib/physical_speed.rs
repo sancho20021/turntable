@@ -1,6 +1,6 @@
 //! Speed of a spinning motor slowly adjusting to the set speed.
 //
-// Used to emulate vinyl wind up and wind down effect, and delayed speed reaction to pitch adjust
+// Gives pitch changes the delayed response of a motor. Play and stop bypass it.
 
 use crate::filters::FirstOrderLPF;
 

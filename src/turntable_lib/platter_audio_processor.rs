@@ -5,7 +5,7 @@ use rtrb::{Consumer, Producer};
 use crate::{
     audio_health::DeckHealth,
     decoder::SAMPLE_RATE,
-    filters::{FirstOrderLPF, StereoDcBlocker, exponential_decay_factor},
+    filters::{StereoDcBlocker, exponential_decay_factor},
     record::{INanos, Record, UNanos, interpolation::Linear},
     stereo_frame::StereoFrame,
     virtual_platter::{PlatterSample, ReadablePlatter},
@@ -63,12 +63,8 @@ pub struct PlatterAudioProcessor {
     first_measurement: PlatterSample,
     /// Newest observed virtual playhead position. strictly newer than first_measurement
     second_measurement: PlatterSample,
-    /// filtered target playhead in nanos
-    filtered_target_playhead: FirstOrderLPF,
     /// filtered lag of played nanos behind last observed nanos
     filtered_lag: INanos,
-    /// last speed of playback
-    last_speed: f64,
     /// drains the DC a still playhead would otherwise hold, see [`DC_BLOCKER_HZ`]
     dc_blocker: StereoDcBlocker,
     /// this deck's health metrics
@@ -143,7 +139,7 @@ impl PlatterAudioProcessor {
         let first_measurement = handles.platter.get_playhead();
         let second_measurement = PlatterSample {
             timestamp_nanos: UNanos(first_measurement.timestamp_nanos.0 + 1),
-            record_pos: first_measurement.record_pos,
+            ..first_measurement
         };
         let processor = PlatterAudioProcessor {
             handles,
@@ -151,9 +147,7 @@ impl PlatterAudioProcessor {
             last_played: None,
             second_measurement,
             first_measurement,
-            filtered_target_playhead: FirstOrderLPF::new(PLAYHEAD_LPF_TAU),
             filtered_lag: INanos(0),
-            last_speed: 0., // one of sources of slow startup
             dc_blocker: StereoDcBlocker::new(DC_BLOCKER_HZ, SAMPLE_RATE),
             health,
             last_output: StereoFrame::default(),
@@ -161,7 +155,16 @@ impl PlatterAudioProcessor {
         processor
     }
 
-    fn update_measurements(&mut self, cur: PlatterSample) {
+    /// Takes in the latest platter sample. Returns whether it starts a new
+    /// epoch, in which case both measurements hold it: a slope never spans a
+    /// break, and extrapolation falls back to the sample's own speed until a
+    /// second sample of the epoch arrives.
+    fn update_measurements(&mut self, cur: PlatterSample) -> bool {
+        if cur.epoch != self.second_measurement.epoch {
+            self.first_measurement = cur;
+            self.second_measurement = cur;
+            return true;
+        }
         if self.second_measurement.timestamp_nanos != cur.timestamp_nanos {
             self.first_measurement = self.second_measurement;
             self.second_measurement = cur;
@@ -170,6 +173,7 @@ impl PlatterAudioProcessor {
             // extrapolation is guessing
             self.health.stale_platter_sample();
         }
+        false
     }
     /// Converts sample number to nanosecs
     pub fn sample_to_nanos(&self, sample: f64) -> f64 {
@@ -196,16 +200,10 @@ impl PlatterAudioProcessor {
             self.set_record(record);
         }
 
-        self.update_measurements(self.handles.platter.get_playhead());
+        let jumped = self.update_measurements(self.handles.platter.get_playhead());
 
         let block_duration = self.block_dur(frames.len());
 
-        // to detect reset, rewind, fast-forward, etc
-        const JUMP_THRESHOLD: INanos = INanos(500_000_000);
-        let observed_played_nanos =
-            INanos(self.second_measurement.record_pos.0 - self.first_measurement.record_pos.0);
-
-        let jumped = observed_played_nanos.0.abs() > JUMP_THRESHOLD.0;
         if jumped {
             declick_from = declick_from.or(Some(self.last_output));
         }
@@ -256,20 +254,29 @@ impl PlatterAudioProcessor {
                     self.first_measurement.record_pos.0 as f64,
                     self.second_measurement.timestamp_nanos.0,
                     self.second_measurement.record_pos.0 as f64,
-                    1., // if interpolation can't be done, assume normal playback speed = 1
+                    self.second_measurement.speed,
                     target_timestamp.0,
                 ) as i64);
 
-                let target_playhead_nanos = INanos(self.filtered_target_playhead.advance(
-                    block_duration.as_secs_f64(),
-                    target_playhead_estimated.0 as f64,
-                ) as i64);
+                // Alpha filter: carry the playhead on at the driver's speed, then
+                // close part of the gap to the estimate. Only that gap is
+                // smoothed, so a steady speed leaves no trail behind the platter.
+                // https://en.wikipedia.org/wiki/Alpha_beta_filter
+                let elapsed = (target_timestamp.0 - last_played.timestamp_nanos.0) as f64;
+                let predicted =
+                    last_played.record_pos.0 as f64 + self.second_measurement.speed * elapsed;
+                let decay =
+                    exponential_decay_factor(block_duration.as_secs_f64(), PLAYHEAD_LPF_TAU);
+                let estimate = target_playhead_estimated.0 as f64;
+                let target_playhead_nanos =
+                    INanos((estimate + (predicted - estimate) * decay) as i64);
 
                 (
                     INanos(last_played.record_pos.0),
                     PlatterSample {
                         timestamp_nanos: target_timestamp,
                         record_pos: target_playhead_nanos,
+                        ..self.second_measurement
                     },
                 )
             }
@@ -282,38 +289,15 @@ impl PlatterAudioProcessor {
                     self.health.playhead_jumped();
                 }
 
-                // Where the anchored block lands. A playing deck feeds the filter
-                // a straight line - position climbing at a steady speed - and a
-                // one-pole trails one forever, by its group delay at DC:
-                // `dt * r / (1 - r)` for a block `dt` and per-block decay `r`.
-                // https://en.wikipedia.org/wiki/Group_delay_and_phase_delay
-                // Landing on that trail is landing in steady state; without it
-                // the filter restarts cold and glides the playback in.
-                let decay =
-                    exponential_decay_factor(block_duration.as_secs_f64(), PLAYHEAD_LPF_TAU);
-                let steady_state_lag_nanos =
-                    self.last_speed * block_duration.as_nanos() as f64 * decay / (1. - decay);
-                let anchor =
-                    INanos(self.second_measurement.record_pos.0 - steady_state_lag_nanos as i64);
-
-                self.filtered_target_playhead.force_state(anchor.0 as f64);
                 self.filtered_lag = INanos(0);
 
-                let playhead =
-                    INanos(anchor.0 - (self.last_speed * block_duration.as_nanos() as f64) as i64);
+                let anchor = self.second_measurement.record_pos;
+                let speed = self.second_measurement.speed;
+                let playhead = INanos(anchor.0 - (speed * block_duration.as_nanos() as f64) as i64);
 
-                (
-                    playhead,
-                    PlatterSample {
-                        timestamp_nanos: self.second_measurement.timestamp_nanos,
-                        record_pos: anchor,
-                    },
-                )
+                (playhead, self.second_measurement)
             }
         };
-
-        self.last_speed = (target_playhead.record_pos.0 - playhead_start.0) as f64
-            / block_duration.as_nanos() as f64;
 
         self.last_played = Some(target_playhead);
 
@@ -420,7 +404,7 @@ mod tests {
     ) -> Vec<StereoFrame> {
         let block_nanos = PlatterAudioProcessor::frames_to_dur_nanos(FRAMES).0;
         let elapsed = block_nanos * block as u64;
-        platter.update_playhead(INanos(elapsed as i64), UNanos(elapsed));
+        platter.update_playhead(INanos(elapsed as i64), UNanos(elapsed), 1.);
 
         let mut frames = vec![StereoFrame::default(); FRAMES];
         processor.write_frames(&mut frames);
@@ -518,7 +502,7 @@ mod tests {
         // Play long enough for the sync loop to reach steady state.
         for block in 0..200u64 {
             let elapsed = block_nanos * block;
-            writable.update_playhead(INanos(elapsed as i64), UNanos(elapsed));
+            writable.update_playhead(INanos(elapsed as i64), UNanos(elapsed), 1.);
             processor.write_frames(&mut frames);
         }
         let playing_peak = frames.iter().map(|f| f.l.abs()).fold(0., f32::max);
@@ -527,19 +511,18 @@ mod tests {
             "the filter ate the music: peak {playing_peak} of a -6dBFS sine"
         );
 
-        // Park it: the platter clock keeps running while the position holds,
-        // which is what the driver does once the speed reaches zero.
+        // Stop it, as the driver does: a new epoch at speed zero, then the
+        // platter clock keeps running while the position holds.
         //
-        // A second is generous: the playhead converges on the parked position
-        // within ~0.2s, and the high-pass has drained what that left by ~0.45s.
-        // The platter's own wind-down comes before any of this and is the
-        // audible part of a stop.
+        // A second is generous: the high-pass has drained the held sample by
+        // ~0.45s.
         let parked_at = INanos((block_nanos * 200) as i64);
         let drain_blocks =
             (1.0 / PlatterAudioProcessor::frames_to_dur(FRAMES).as_secs_f64()).ceil() as u64;
+        writable.reseat_playhead(parked_at, UNanos(block_nanos * 200), 0.);
         for block in 200..200 + drain_blocks {
             let elapsed = block_nanos * block;
-            writable.update_playhead(parked_at, UNanos(elapsed));
+            writable.update_playhead(parked_at, UNanos(elapsed), 0.);
             processor.write_frames(&mut frames);
         }
 
@@ -605,7 +588,7 @@ mod tests {
         let mut advance = |platter: &mut WritablePlatter, clock: &mut UNanos| {
             let at = platter.get_playhead();
             *clock = UNanos(clock.0 + block_nanos);
-            platter.update_playhead(INanos(at.record_pos.0 + block_nanos as i64), *clock);
+            platter.update_playhead(INanos(at.record_pos.0 + block_nanos as i64), *clock, 1.);
         };
 
         for _ in 0..WARM_UP {
@@ -647,16 +630,16 @@ mod tests {
     /// it lands. That the step is there at all is the defect.
     #[test]
     fn a_seek_does_not_tear_the_stream() {
-        // well past JUMP_THRESHOLD, so the processor takes its re-anchor branch
         let by = Duration::from_secs(2) + Duration::from_secs_f64(0.5 / TONE_HZ);
 
         let step = worst_step_across(tone(5., TONE_HZ, TONE_PEAK), |platter, _| {
-            // what `PlatterEvent::MovePlayhead` does: the position moves, the
-            // clock does not
+            // what `PlatterEvent::MovePlayhead` does: the position moves in a
+            // new epoch, the clock does not
             let at = platter.get_playhead();
-            platter.update_playhead(
+            platter.reseat_playhead(
                 INanos(at.record_pos.0 + by.as_nanos() as i64),
                 at.timestamp_nanos,
+                at.speed,
             );
         });
 
@@ -667,7 +650,13 @@ mod tests {
     }
 
     /// Rendered playback speed, one entry per block, for the blocks that follow
-    /// a seek. `1.0` is nominal: a block of record time per block of clock time.
+    /// `disturb`. `1.0` is nominal: a block of record time per block of clock
+    /// time.
+    ///
+    /// The platter starts at `speed` and moves at whatever speed it last
+    /// carries, as the driver does. With `stale`, the first block after
+    /// `disturb` finds no fresh sample, the way a callback can land between
+    /// two driver updates.
     ///
     /// Read off `last_played`, the position the render loop walked each block
     /// to, which [`the_block_lands_on_the_position_it_records`] keeps honest
@@ -675,7 +664,13 @@ mod tests {
     /// the measurement exact - a step of one sample off `f32` values in the tens
     /// of thousands quantises to a fraction of a percent, which is the size of
     /// the thing being measured.
-    fn speeds_after_seek(frames_n: usize, blocks: usize) -> Vec<f64> {
+    fn speeds_after(
+        frames_n: usize,
+        blocks: usize,
+        speed: f64,
+        stale: bool,
+        disturb: impl FnOnce(&mut WritablePlatter),
+    ) -> Vec<f64> {
         let (mut platter, readable) = new_platter();
         let (mut records_in, next_record) = rtrb::RingBuffer::new(1);
         let (used_records, _used) = rtrb::RingBuffer::new(3);
@@ -693,10 +688,12 @@ mod tests {
         let block_nanos = PlatterAudioProcessor::frames_to_dur_nanos(frames_n).0;
         let mut frames = vec![StereoFrame::default(); frames_n];
         let mut clock = UNanos(0);
+        platter.update_playhead(INanos(0), clock, speed);
         let mut advance = |platter: &mut WritablePlatter, clock: &mut UNanos| {
             let at = platter.get_playhead();
             *clock = UNanos(clock.0 + block_nanos);
-            platter.update_playhead(INanos(at.record_pos.0 + block_nanos as i64), *clock);
+            let moved = (at.speed * block_nanos as f64) as i64;
+            platter.update_playhead(INanos(at.record_pos.0 + moved), *clock, at.speed);
         };
 
         // Eight `PLAYHEAD_LPF_TAU` of settling, however many blocks that is at
@@ -708,18 +705,14 @@ mod tests {
             processor.write_frames(&mut frames);
         }
 
-        // What `PlatterEvent::MovePlayhead` does: the position moves, the clock
-        // does not. Well past `JUMP_THRESHOLD`, so the re-anchor branch runs.
-        let at = platter.get_playhead();
-        platter.update_playhead(
-            INanos(at.record_pos.0 + Duration::from_secs(2).as_nanos() as i64),
-            at.timestamp_nanos,
-        );
+        disturb(&mut platter);
 
         let mut previous = processor.last_played.expect("warm-up played blocks");
         (0..blocks)
-            .map(|_| {
-                advance(&mut platter, &mut clock);
+            .map(|block| {
+                if !(stale && block == 0) {
+                    advance(&mut platter, &mut clock);
+                }
                 processor.write_frames(&mut frames);
                 let now = processor.last_played.expect("a block has been played");
                 let speed = (now.record_pos.0 - previous.record_pos.0) as f64 / block_nanos as f64;
@@ -729,36 +722,208 @@ mod tests {
             .collect()
     }
 
-    /// A seek moves the playhead; it must not bend the pitch on the way out.
+    /// What `PlatterEvent::MovePlayhead` does: the position moves in a new
+    /// epoch, the clock does not.
+    fn seek(by: Duration) -> impl FnOnce(&mut WritablePlatter) {
+        move |platter| {
+            let at = platter.get_playhead();
+            platter.reseat_playhead(
+                INanos(at.record_pos.0 + by.as_nanos() as i64),
+                at.timestamp_nanos,
+                at.speed,
+            );
+        }
+    }
+
+    /// What the driver does on play or stop: the position holds, and the new
+    /// speed starts a new epoch.
+    fn set_speed(speed: f64) -> impl FnOnce(&mut WritablePlatter) {
+        move |platter| {
+            let at = platter.get_playhead();
+            platter.reseat_playhead(at.record_pos, at.timestamp_nanos, speed);
+        }
+    }
+
+    /// Buffer sizes at which, past the landing block, some block strays from
+    /// `expected` by 1% or more, each with the speeds it rendered.
     ///
-    /// The landing block is exempt: it is the one the seek reseats, and its
-    /// speed is whatever the re-anchor chose. Every block after it is ordinary
-    /// playback and must run at nominal speed.
-    #[test]
-    fn a_seek_does_not_chirp_the_speed() {
-        let bent: Vec<String> = [256, 512, 1024, 2048]
+    /// The landing block is exempt: it is the one the reseat places, and its
+    /// speed is whatever the re-anchor chose.
+    fn strays(expected: f64, speeds_at: impl Fn(usize) -> Vec<f64>) -> Vec<String> {
+        [256, 512, 1024, 2048]
             .into_iter()
             .filter_map(|frames_n| {
-                let speeds = speeds_after_seek(frames_n, 12);
+                let speeds = speeds_at(frames_n);
                 let worst = speeds[1..]
                     .iter()
-                    .fold(0f64, |worst, speed| worst.max((speed - 1.).abs()));
+                    .fold(0f64, |worst, speed| worst.max((speed - expected).abs()));
 
                 (worst >= 0.01).then(|| {
                     format!(
                         "{frames_n} frames: {:.1}% {:.3?}",
                         worst * 100.,
-                        &speeds[1..6]
+                        &speeds[..6]
                     )
                 })
             })
-            .collect();
+            .collect()
+    }
 
+    /// A seek moves the playhead; it must not bend the pitch on the way out.
+    #[test]
+    fn a_seek_does_not_chirp_the_speed() {
+        let bent = strays(1., |frames_n| {
+            speeds_after(frames_n, 12, 1., false, seek(Duration::from_secs(2)))
+        });
         assert!(
             bent.is_empty(),
             "a seek bends the speed - {}",
             bent.join(" | ")
         );
+    }
+
+    /// A jump shorter than the smoothing can hide is still a jump.
+    #[test]
+    fn a_short_seek_does_not_chirp_the_speed() {
+        let bent = strays(1., |frames_n| {
+            speeds_after(frames_n, 12, 1., false, seek(Duration::from_millis(100)))
+        });
+        assert!(
+            bent.is_empty(),
+            "a short seek bends the speed - {}",
+            bent.join(" | ")
+        );
+    }
+
+    /// A callback that finds no fresh sample right after a seek carries on at
+    /// the sample's speed.
+    #[test]
+    fn a_stale_sample_after_a_seek_carries_on() {
+        let bent = strays(1., |frames_n| {
+            speeds_after(frames_n, 12, 1., true, seek(Duration::from_secs(2)))
+        });
+        assert!(
+            bent.is_empty(),
+            "a stale sample after a seek bends the speed - {}",
+            bent.join(" | ")
+        );
+    }
+
+    #[test]
+    fn play_starts_at_full_speed() {
+        let bent = strays(1., |frames_n| {
+            speeds_after(frames_n, 12, 0., false, set_speed(1.))
+        });
+        assert!(bent.is_empty(), "play ramps up - {}", bent.join(" | "));
+    }
+
+    #[test]
+    fn stop_halts_within_a_block() {
+        let bent = strays(0., |frames_n| {
+            speeds_after(frames_n, 12, 1., false, set_speed(0.))
+        });
+        assert!(bent.is_empty(), "stop coasts - {}", bent.join(" | "));
+    }
+
+    /// A deck at `frames_n` on the ramp record, with the output high-pass out of
+    /// the way so each frame reads back as the record position it played.
+    fn deck_on_a_ramp(frames_n: usize) -> (PlatterAudioProcessor, WritablePlatter) {
+        let (platter, readable) = new_platter();
+        let (mut records_in, next_record) = rtrb::RingBuffer::new(1);
+        let (used_records, _used) = rtrb::RingBuffer::new(3);
+        let mut processor = PlatterAudioProcessor::new(AudioProcessorHandles {
+            next_record,
+            used_records,
+            platter: readable,
+            health: AudioHealth::new(frames_n as u32, SAMPLE_RATE, 1).deck(0),
+        });
+        processor.dc_blocker = StereoDcBlocker::bypass();
+        records_in.push(Arc::new(ramp_record(400_000))).unwrap();
+        (processor, platter)
+    }
+
+    /// Play from a parked deck starts on the record where it rested. The
+    /// renderer ends each block on the newest platter sample, so the first
+    /// block reaches back by at most one block.
+    #[test]
+    fn play_starts_where_the_deck_rested() {
+        for frames_n in [64usize, 256, 1024] {
+            let (mut processor, mut platter) = deck_on_a_ramp(frames_n);
+            let block = PlatterAudioProcessor::frames_to_dur_nanos(frames_n).0;
+            let rest = INanos(2_000_000_000);
+            let mut clock = 0;
+            let mut frames = vec![StereoFrame::default(); frames_n];
+
+            platter.reseat_playhead(rest, UNanos(clock), 0.);
+            for _ in 0..200 {
+                clock += block;
+                platter.update_playhead(rest, UNanos(clock), 0.);
+                processor.write_frames(&mut frames);
+            }
+
+            platter.reseat_playhead(rest, UNanos(clock), 1.);
+            processor.write_frames(&mut frames);
+
+            // The declick blends the first frames with the last output, so the
+            // record position is read just past it.
+            let past_declick = PlatterAudioProcessor::declick_frames(frames_n).min(frames_n - 1);
+            let started_at = frames[past_declick].l as f64 - past_declick as f64;
+            let rest_sample = rest.0 as f64 / 1e9 * SAMPLE_RATE as f64;
+            let reach_back = rest_sample - started_at;
+            assert!(
+                reach_back <= frames_n as f64 + 1.,
+                "{frames_n} frames: play starts {:.1}ms before the rest",
+                reach_back / SAMPLE_RATE as f64 * 1000.
+            );
+        }
+    }
+
+    /// A hand landing on a playing record stops it under the hand. The platter
+    /// holds still at the hand from that moment and reports no speed, and the
+    /// audio goes no further than a couple of blocks past where it was.
+    #[test]
+    fn a_grab_stops_the_record_under_the_hand() {
+        for frames_n in [64usize, 256, 1024] {
+            let (mut processor, mut platter) = deck_on_a_ramp(frames_n);
+            let block = PlatterAudioProcessor::frames_to_dur_nanos(frames_n).0;
+            let mut clock = 0;
+            let mut pos = 1_000_000_000i64;
+            let mut frames = vec![StereoFrame::default(); frames_n];
+
+            platter.reseat_playhead(INanos(pos), UNanos(clock), 1.);
+            for _ in 0..200 {
+                clock += block;
+                pos += block as i64;
+                platter.update_playhead(INanos(pos), UNanos(clock), 1.);
+                processor.write_frames(&mut frames);
+            }
+            let played_at_grab = processor
+                .last_played
+                .expect("blocks were played")
+                .record_pos;
+
+            let hand = INanos(pos);
+            let mut furthest = played_at_grab;
+            for _ in 0..200 {
+                clock += block;
+                platter.update_playhead(hand, UNanos(clock), 0.);
+                processor.write_frames(&mut frames);
+                furthest = furthest.max(processor.last_played.unwrap().record_pos);
+            }
+            let settled = processor.last_played.unwrap().record_pos;
+
+            let ms = |nanos: i64| nanos as f64 / 1e6;
+            assert!(
+                (settled.0 - hand.0).abs() < 100_000,
+                "{frames_n} frames: settled {:.2}ms from the hand",
+                ms(settled.0 - hand.0)
+            );
+            assert!(
+                furthest.0 - played_at_grab.0 <= 2 * block as i64,
+                "{frames_n} frames: the record ran on {:.2}ms after the grab",
+                ms(furthest.0 - played_at_grab.0)
+            );
+        }
     }
 
     /// Pausing parks the playhead on whatever sample it stopped on, and the
@@ -787,7 +952,7 @@ mod tests {
         let mut clock = 0u64;
         for _ in 0..400 {
             clock += block_nanos;
-            platter.update_playhead(INanos(clock as i64), UNanos(clock));
+            platter.update_playhead(INanos(clock as i64), UNanos(clock), 1.);
             processor.write_frames(&mut frames);
         }
 
@@ -797,9 +962,10 @@ mod tests {
         let parked_at = INanos(clock as i64 / period_nanos * period_nanos + period_nanos / 4);
         let drain_blocks =
             (1.0 / PlatterAudioProcessor::frames_to_dur(FRAMES).as_secs_f64()).ceil() as u64;
+        platter.reseat_playhead(parked_at, UNanos(clock), 0.);
         for _ in 0..drain_blocks {
             clock += block_nanos;
-            platter.update_playhead(parked_at, UNanos(clock));
+            platter.update_playhead(parked_at, UNanos(clock), 0.);
             processor.write_frames(&mut frames);
         }
         let parked_peak = frames.iter().map(|f| f.l.abs()).fold(0., f32::max);
@@ -810,9 +976,10 @@ mod tests {
         // every sample from here belongs to the deck.
         records_in.push(Arc::new(tone(5., TONE_HZ, 0.))).unwrap();
         let mut worst = 0f32;
+        platter.reseat_playhead(INanos(0), UNanos(clock), 0.);
         for _ in 0..drain_blocks {
             clock += block_nanos;
-            platter.update_playhead(INanos(0), UNanos(clock));
+            platter.update_playhead(INanos(0), UNanos(clock), 0.);
             processor.write_frames(&mut frames);
             worst = frames.iter().map(|f| f.l.abs()).fold(worst, f32::max);
         }
