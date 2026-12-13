@@ -41,10 +41,10 @@ enum Commands {
         #[arg(long)]
         touchpad: bool,
 
-        /// MIDI port name substring (default: the first DDJ port)
-        #[arg(long)]
+        /// MIDI port name substring
+        #[arg(long, default_value = "flx4")]
         #[cfg_attr(feature = "sdl", arg(conflicts_with = "touchpad"))]
-        midi_port: Option<String>,
+        midi_port: String,
 
         /// Tempo fader range as a fraction, e.g. 0.08 for +/-8%
         #[arg(long, default_value_t = 0.08)]
@@ -159,11 +159,8 @@ fn link_latest_log(log_path: &std::path::Path) {
     }
 }
 
-fn midi_input(port: &Option<String>, pitch_range: f64) -> Input<'_> {
-    Input::Midi {
-        port: port.as_deref(),
-        pitch_range,
-    }
+fn midi_input(port: &str, pitch_range: f64) -> Input<'_> {
+    Input::Midi { port, pitch_range }
 }
 
 fn main() {

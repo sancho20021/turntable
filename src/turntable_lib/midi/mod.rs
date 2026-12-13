@@ -17,34 +17,26 @@ pub mod message;
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use crossbeam::channel::Sender;
 use midir::{Ignore, MidiInput, MidiInputConnection};
 
 use crate::{clock_sync::ExternalClock, input_event::InputEvent, midi::message::MidiMessage};
 
-/// The first port whose name contains `query`, ignoring case. Without a
-/// query, the first port that looks like a DDJ.
-fn find_port(input: &MidiInput, query: Option<&str>) -> anyhow::Result<midir::MidiInputPort> {
+/// The first port whose name contains `query`, ignoring case.
+fn find_port(input: &MidiInput, query: &str) -> anyhow::Result<midir::MidiInputPort> {
     let ports = input.ports();
-    if ports.is_empty() {
-        bail!("No MIDI input ports found - is the controller plugged in and powered?");
-    }
+    let needle = query.to_lowercase();
 
-    let port = match query.map(str::trim).filter(|q| !q.is_empty()) {
-        Some(query) => {
-            let needle = query.to_lowercase();
-            ports
-                .iter()
-                .find(|port| {
-                    input
-                        .port_name(port)
-                        .is_ok_and(|name| name.to_lowercase().contains(&needle))
-                })
-                .cloned()
-                .with_context(|| format!("No MIDI port matching {query:?}"))?
-        }
-        None => find_ddj_port(input).with_context(|| {
+    ports
+        .iter()
+        .find(|port| {
+            input
+                .port_name(port)
+                .is_ok_and(|name| name.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .with_context(|| {
             let names = ports
                 .iter()
                 .filter_map(|port| input.port_name(port).ok())
@@ -52,27 +44,10 @@ fn find_port(input: &MidiInput, query: Option<&str>) -> anyhow::Result<midir::Mi
                 .join(", ");
 
             format!(
-                "No DDJ controller among the MIDI ports ({names}). Name one with \
-                 --midi-port, or see them all with `turntable list-midi`."
+                "No MIDI port matching {query:?} among ({names}). Is the controller \
+                 plugged in and powered? Name another with --midi-port."
             )
-        })?,
-    };
-
-    Ok(port)
-}
-
-/// The first port whose name looks like a Pioneer DDJ.
-fn find_ddj_port(input: &MidiInput) -> Option<midir::MidiInputPort> {
-    input
-        .ports()
-        .iter()
-        .find(|port| {
-            input.port_name(port).is_ok_and(|name| {
-                let name = name.to_lowercase();
-                name.contains("ddj") || name.contains("flx")
-            })
         })
-        .cloned()
 }
 
 /// Logs every MIDI input port, for `turntable list-midi`.
@@ -90,7 +65,7 @@ pub fn list_ports() -> anyhow::Result<Vec<String>> {
 /// The returned connection must stay alive for as long as input is wanted:
 /// dropping it closes the port and the callback stops running.
 pub fn start(
-    port_query: Option<&str>,
+    port_query: &str,
     pitch_range: f64,
     events: Sender<InputEvent>,
 ) -> anyhow::Result<MidiInputConnection<()>> {

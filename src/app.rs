@@ -82,8 +82,8 @@ pub enum Input<'a> {
     #[cfg(feature = "sdl")]
     Touchpad,
     Midi {
-        /// port name substring; `None` takes the first DDJ port
-        port: Option<&'a str>,
+        /// port name substring
+        port: &'a str,
         /// tempo fader range as a fraction, 0.08 = +/-8%
         pitch_range: f64,
     },
