@@ -339,10 +339,14 @@ fn run_app<const DECKS: usize>(
     // Whichever source owns the main thread blocks here until the app stops.
     match source {
         #[cfg(feature = "sdl")]
-        Source::Touchpad { active_deck } => {
-            run_sdl_source::<DECKS>(active_deck, notices.clone(), &events_snd, &dispatcher)
-        }
-        Source::Midi { controller } => run_midi_source(controller, &dispatcher),
+        Source::Touchpad { active_deck } => run_sdl_source::<DECKS>(
+            active_deck,
+            notices.clone(),
+            &events_snd,
+            &dispatcher,
+            &tui_handle,
+        ),
+        Source::Midi { controller } => run_midi_source(controller, &dispatcher, &tui_handle),
     }
 
     // 4. Teardown & Thread Joining
@@ -462,6 +466,7 @@ fn run_sdl_source<const DECKS: usize>(
     notices: Notices,
     events: &Sender<InputEvent>,
     dispatcher: &JoinHandle<[DeckController; DECKS]>,
+    tui: &JoinHandle<()>,
 ) {
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
@@ -478,7 +483,7 @@ fn run_sdl_source<const DECKS: usize>(
     // The wait has a timeout only so that a quit raised somewhere else - Ctrl-C
     // in the TUI - is noticed within it. Events arriving on the pump still wake
     // it immediately, so input latency is untouched.
-    while !dispatcher.is_finished() {
+    while !dispatcher.is_finished() && !tui.is_finished() {
         let Some(event) = pump.wait_event_timeout(QUIT_POLL_MS) else {
             continue;
         };
@@ -512,8 +517,9 @@ fn run_sdl_source<const DECKS: usize>(
 fn run_midi_source<const DECKS: usize>(
     _controller: MidiInputConnection<()>,
     dispatcher: &JoinHandle<[DeckController; DECKS]>,
+    tui: &JoinHandle<()>,
 ) {
-    while !dispatcher.is_finished() {
+    while !dispatcher.is_finished() && !tui.is_finished() {
         std::thread::sleep(Duration::from_millis(QUIT_POLL_MS as u64));
     }
 }
