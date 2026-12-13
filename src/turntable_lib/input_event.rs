@@ -1,4 +1,10 @@
-use std::time::Instant;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 use crate::{deck_controller::DeckId, record::TrackRef};
 
@@ -15,6 +21,36 @@ pub enum InputEvent {
     Deck(DeckId, DeckEvent),
     /// Addressed at the app as a whole.
     App(AppEvent),
+}
+
+/// How an input source picks the deck a control acts on.
+#[derive(Debug, Clone)]
+pub enum DeckAddressing {
+    /// One set of controls, pointed at one deck at a time. The source writes
+    /// the deck's index here.
+    Selected(Arc<AtomicUsize>),
+    /// Every deck has its own controls.
+    PerDeck,
+}
+
+impl DeckAddressing {
+    /// The deck the controls point at, under [`Self::Selected`].
+    pub fn selected(&self) -> Option<usize> {
+        match self {
+            Self::Selected(deck) => Some(deck.load(Ordering::Relaxed)),
+            Self::PerDeck => None,
+        }
+    }
+
+    /// How to load the record in the tray with this source.
+    pub fn load_hint(&self) -> String {
+        match self {
+            Self::Selected(deck) => {
+                format!("Enter → load on Deck {}", deck.load(Ordering::Relaxed) + 1)
+            }
+            Self::PerDeck => "press LOAD on a deck".to_string(),
+        }
+    }
 }
 
 /// A command that belongs to no particular deck.

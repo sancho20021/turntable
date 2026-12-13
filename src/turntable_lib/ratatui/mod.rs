@@ -24,7 +24,7 @@ use ratatui::{
 };
 use std::io::stdout;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ use percent_encoding::percent_decode_str;
 
 use crate::{
     deck_controller::{DeckState, RecordInfo},
-    input_event::{AppEvent, InputEvent},
+    input_event::{AppEvent, DeckAddressing, InputEvent},
     notices::{Level, Notice, Notices},
     record::{INanos, TrackRef, UNanos},
     recorder::{RecorderState, Signal, clock},
@@ -92,11 +92,8 @@ fn format_nanos(nanos: INanos) -> String {
     format!("{minutes:02}:{seconds:02}")
 }
 
-/// `active_deck` is `None` when no input device has such a concept - a MIDI
-/// controller addresses decks directly - and the display drops the marker and
-/// the keyboard hint accordingly.
 pub fn spawn_tui_thread<const DECKS: usize>(
-    active_deck: Option<Arc<AtomicUsize>>,
+    addressing: DeckAddressing,
     deck_states: [Arc<DeckState>; DECKS],
     platters: [ReadablePlatter; DECKS],
     tray_state: Arc<RwLock<TrayState>>,
@@ -123,9 +120,6 @@ pub fn spawn_tui_thread<const DECKS: usize>(
         while !shutdown.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
 
-            let current_active = active_deck
-                .as_ref()
-                .map(|deck| deck.load(Ordering::Relaxed));
             let notice = notices.current();
             let recording = recording
                 .as_ref()
@@ -138,7 +132,7 @@ pub fn spawn_tui_thread<const DECKS: usize>(
                         frame,
                         &deck_states,
                         &platters,
-                        current_active,
+                        &addressing,
                         tray,
                         &typed,
                         notice,
@@ -293,11 +287,7 @@ fn spinner(elapsed: Duration) -> char {
 }
 
 /// One line describing what is in the tray, and how it should be coloured.
-fn tray_line(
-    tray: Option<TrayState>,
-    typed: &str,
-    active_deck_idx: Option<usize>,
-) -> (String, Style) {
+fn tray_line(tray: Option<TrayState>, typed: &str, addressing: &DeckAddressing) -> (String, Style) {
     if !typed.is_empty() {
         return (
             format!("›  {typed}▌   Enter: look up"),
@@ -341,10 +331,7 @@ fn tray_line(
         }
 
         TrayState::Ready { info } => {
-            let hint = match active_deck_idx {
-                Some(idx) => format!("Enter → load on Deck {}", idx + 1),
-                None => "press LOAD on a deck".to_string(),
-            };
+            let hint = addressing.load_hint();
             (
                 format!("●  ready      {}   {hint}", track_label(&info.track)),
                 Style::default().fg(LIT).add_modifier(Modifier::BOLD),
@@ -481,7 +468,7 @@ fn render_tui<const DECKS: usize>(
     frame: &mut Frame,
     deck_states: &[Arc<DeckState>; DECKS],
     platters: &[ReadablePlatter; DECKS],
-    active_deck_idx: Option<usize>,
+    addressing: &DeckAddressing,
     tray: Option<TrayState>,
     typed: &str,
     notice: Option<Notice>,
@@ -511,11 +498,12 @@ fn render_tui<const DECKS: usize>(
         .map(|h| Cell::from(h).bold().fg(LABEL));
     let header = Row::new(header_cells).height(1).bottom_margin(1);
 
+    let selected_deck = addressing.selected();
     let rows = (0..DECKS).map(|idx| {
         let state = &deck_states[idx];
         let platter = &platters[idx];
 
-        let is_target = active_deck_idx == Some(idx);
+        let is_target = selected_deck == Some(idx);
 
         // 1. Highlight active control deck
         let (prefix, row_style) = if is_target {
@@ -604,7 +592,7 @@ fn render_tui<const DECKS: usize>(
         })
         .split(chunks[2]);
 
-    let (tray_text, tray_style) = tray_line(tray, typed, active_deck_idx);
+    let (tray_text, tray_style) = tray_line(tray, typed, addressing);
     let tray_widget = Paragraph::new(tray_text)
         .style(tray_style)
         .block(panel(" Record Tray "));
@@ -643,7 +631,7 @@ fn render_tui<const DECKS: usize>(
 mod tests {
     use super::{CUE, parse_dropped_path, render_cue, to_input_event, track_label, tray_line};
     use crate::deck_controller::RecordInfo;
-    use crate::input_event::{AppEvent, InputEvent};
+    use crate::input_event::{AppEvent, DeckAddressing, InputEvent};
     use crate::record::{INanos, TrackMeta, TrackRef, UNanos, envelope};
     use crate::tray::TrayState;
     use ratatui::Terminal;
@@ -780,7 +768,7 @@ mod tests {
         ];
 
         for state in states {
-            let (line, _) = tray_line(Some(state), "", Some(0));
+            let (line, _) = tray_line(Some(state), "", &DeckAddressing::PerDeck);
             assert!(line.contains("Loraine James — Glitch the System"), "{line}");
         }
     }

@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -22,7 +22,7 @@ use localdeck_storage::operations::Storage;
 
 use crate::cards_config::{self, CardsConfig};
 #[cfg(feature = "sdl")]
-use std::time::Instant;
+use std::{sync::atomic::AtomicUsize, time::Instant};
 #[cfg(feature = "sdl")]
 use turntable_lib::sdl_input::SdlInputMapper;
 use turntable_lib::{
@@ -30,7 +30,7 @@ use turntable_lib::{
     card_library::Library,
     deck_controller::{self, DeckController, DeckId},
     decoder::SAMPLE_RATE,
-    input_event::{AppEvent, DeckEvent, InputEvent},
+    input_event::{AppEvent, DeckAddressing, DeckEvent, InputEvent},
     input_profile::InputProfile,
     midi,
     notices::Notices,
@@ -115,8 +115,7 @@ fn default_routing(input: Input) -> Vec<usize> {
 enum Source {
     #[cfg(feature = "sdl")]
     Touchpad {
-        /// Deck the keyboard and mouse act on. The SDL mapper writes it and
-        /// the TUI shows it.
+        /// Deck the keyboard and mouse act on, written by the SDL mapper.
         active_deck: Arc<AtomicUsize>,
     },
     Midi {
@@ -155,13 +154,11 @@ impl Source {
         }
     }
 
-    /// `Some` for the touchpad. A MIDI controller names its deck in every
-    /// message.
-    fn active_deck(&self) -> Option<Arc<AtomicUsize>> {
+    fn addressing(&self) -> DeckAddressing {
         match self {
             #[cfg(feature = "sdl")]
-            Source::Touchpad { active_deck } => Some(Arc::clone(active_deck)),
-            Source::Midi { .. } => None,
+            Source::Touchpad { active_deck } => DeckAddressing::Selected(Arc::clone(active_deck)),
+            Source::Midi { .. } => DeckAddressing::PerDeck,
         }
     }
 }
@@ -317,7 +314,7 @@ fn run_app<const DECKS: usize>(
 
     // Spawn polling TUI thread, which doubles as the drag and drop source
     let tui_handle = spawn_tui_thread::<DECKS>(
-        source.active_deck(),
+        source.addressing(),
         array::from_fn(|i| controllers[i].get_state()),
         array::from_fn(|i| controllers[i].get_platter()),
         Arc::clone(&tray_state),
