@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -20,10 +20,9 @@ use midir::MidiInputConnection;
 use localdeck_qr_scanner::{QrScanner, ScanEvent};
 use localdeck_storage::operations::Storage;
 
-use crate::InputKind;
 use crate::cards_config::{self, CardsConfig};
 #[cfg(feature = "sdl")]
-use std::{sync::atomic::AtomicUsize, time::Instant};
+use std::time::Instant;
 #[cfg(feature = "sdl")]
 use turntable_lib::sdl_input::SdlInputMapper;
 use turntable_lib::{
@@ -47,10 +46,7 @@ use turntable_lib::{
 
 /// Everything the app was asked to do, as parsed from the command line.
 pub struct Options<'a> {
-    pub input: InputKind,
-    pub midi_port: Option<&'a str>,
-    /// tempo fader range as a fraction, 0.08 = +/-8%
-    pub pitch_range: f64,
+    pub input: Input<'a>,
     /// stereo pair per deck, used verbatim; `None` takes it from the input source
     pub deck_routing: Option<&'a [usize]>,
     pub device_query: Option<&'a str>,
@@ -80,12 +76,25 @@ pub const DEFAULT_BUFFER_FRAMES: u32 = 512;
 /// Smallest buffer the command line takes without `--force-buffer`.
 pub const MIN_SAFE_BUFFER_FRAMES: u32 = 256;
 
-impl InputKind {
+/// The device driving the decks, with the settings only it reads.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Input<'a> {
+    #[cfg(feature = "sdl")]
+    Touchpad,
+    Midi {
+        /// port index or name substring; `None` takes the first DDJ port
+        port: Option<&'a str>,
+        /// tempo fader range as a fraction, 0.08 = +/-8%
+        pitch_range: f64,
+    },
+}
+
+impl Input<'_> {
     fn name(self) -> &'static str {
         match self {
             #[cfg(feature = "sdl")]
-            InputKind::Touchpad => "touchpad",
-            InputKind::Midi => "MIDI controller",
+            Input::Touchpad => "touchpad",
+            Input::Midi { .. } => "MIDI controller",
         }
     }
 }
@@ -94,11 +103,66 @@ impl InputKind {
 ///
 /// Which pair is which is a fact about the cables, so a rig patched the other
 /// way says so with `--routing 1,0`.
-fn default_routing(input: InputKind) -> Vec<usize> {
+fn default_routing(input: Input) -> Vec<usize> {
     match input {
         #[cfg(feature = "sdl")]
-        InputKind::Touchpad => vec![0],
-        InputKind::Midi => (0..midi::flx4::DECKS).collect(),
+        Input::Touchpad => vec![0],
+        Input::Midi { .. } => (0..midi::flx4::DECKS).collect(),
+    }
+}
+
+/// The opened input, with what it holds for the length of the run.
+enum Source {
+    #[cfg(feature = "sdl")]
+    Touchpad {
+        /// Deck the keyboard and mouse act on. The SDL mapper writes it and
+        /// the TUI shows it.
+        active_deck: Arc<AtomicUsize>,
+    },
+    Midi {
+        /// Dropping it closes the port.
+        controller: MidiInputConnection<()>,
+    },
+}
+
+impl Source {
+    /// Opens the input named in `options`.
+    fn open(options: &Options, events: &Sender<InputEvent>) -> anyhow::Result<Self> {
+        match options.input {
+            #[cfg(feature = "sdl")]
+            Input::Touchpad => Ok(Source::Touchpad {
+                active_deck: Arc::new(AtomicUsize::new(0)),
+            }),
+            Input::Midi { port, pitch_range } => {
+                let controller = midi::start(port, pitch_range, events.clone())
+                    .context("Cannot start MIDI input")?;
+                Ok(Source::Midi { controller })
+            }
+        }
+    }
+
+    /// One input unit is a touchpad pixel or a jog wheel tick. The profile is
+    /// all the engine is told about the difference.
+    fn profile(&self, options: &Options) -> InputProfile {
+        match self {
+            #[cfg(feature = "sdl")]
+            Source::Touchpad { .. } => {
+                InputProfile::touchpad(options.sensitivity, options.nudge_responsiveness)
+            }
+            Source::Midi { .. } => {
+                InputProfile::jog_wheel(options.sensitivity, options.nudge_responsiveness)
+            }
+        }
+    }
+
+    /// `Some` for the touchpad. A MIDI controller names its deck in every
+    /// message.
+    fn active_deck(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            #[cfg(feature = "sdl")]
+            Source::Touchpad { active_deck } => Some(Arc::clone(active_deck)),
+            Source::Midi { .. } => None,
+        }
     }
 }
 
@@ -144,7 +208,7 @@ pub fn start(options: Options) {
 
 fn run_app<const DECKS: usize>(
     deck_routing: [usize; DECKS],
-    input: InputKind,
+    input: Input,
     notices: Notices,
     options: &Options,
 ) {
@@ -159,7 +223,15 @@ fn run_app<const DECKS: usize>(
     // and a MIDI callback runs on a driver thread we are only handed.
     let (events_snd, events_rcv) = bounded(EVENT_QUEUE_LEN);
 
-    let controller = (input == InputKind::Midi).then(|| open_controller(options, &events_snd));
+    // The TUI has not taken the screen yet, so the message stays visible.
+    let source = match Source::open(options, &events_snd) {
+        Ok(source) => source,
+        Err(e) => {
+            log::error!("{e:#}");
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+    };
 
     // Opened before the decks and the stream, so a run that cannot have the
     // library or scanner it needs fails with nothing yet to unwind.
@@ -184,26 +256,7 @@ fn run_app<const DECKS: usize>(
         notices.warn(message);
     }
 
-    // One input unit is a touchpad pixel or a jog wheel tick depending on what
-    // is driving the decks, which is the only thing the engine needs to be told
-    // about the difference.
-    let input_profile = match input {
-        #[cfg(feature = "sdl")]
-        InputKind::Touchpad => {
-            InputProfile::touchpad(options.sensitivity, options.nudge_responsiveness)
-        }
-        InputKind::Midi => {
-            InputProfile::jog_wheel(options.sensitivity, options.nudge_responsiveness)
-        }
-    };
-
-    // Only the keyboard has a notion of an active deck; a MIDI controller names
-    // its deck in every message.
-    let active_deck = match input {
-        #[cfg(feature = "sdl")]
-        InputKind::Touchpad => Some(Arc::new(AtomicUsize::new(0))),
-        InputKind::Midi => None,
-    };
+    let input_profile = source.profile(options);
 
     // One health struct for the whole stream, with a slot per deck. The audio
     // thread only ever bumps atomics in it; the monitor thread does the logging.
@@ -264,7 +317,7 @@ fn run_app<const DECKS: usize>(
 
     // Spawn polling TUI thread, which doubles as the drag and drop source
     let tui_handle = spawn_tui_thread::<DECKS>(
-        active_deck.clone(),
+        source.active_deck(),
         array::from_fn(|i| controllers[i].get_state()),
         array::from_fn(|i| controllers[i].get_platter()),
         Arc::clone(&tray_state),
@@ -287,18 +340,12 @@ fn run_app<const DECKS: usize>(
     );
 
     // Whichever source owns the main thread blocks here until the app stops.
-    match input {
+    match source {
         #[cfg(feature = "sdl")]
-        InputKind::Touchpad => run_sdl_source::<DECKS>(
-            active_deck.expect("touchpad input always has an active deck"),
-            notices.clone(),
-            &events_snd,
-            &dispatcher,
-        ),
-        InputKind::Midi => run_midi_source(
-            controller.expect("MIDI input always has a controller"),
-            &dispatcher,
-        ),
+        Source::Touchpad { active_deck } => {
+            run_sdl_source::<DECKS>(active_deck, notices.clone(), &events_snd, &dispatcher)
+        }
+        Source::Midi { controller } => run_midi_source(controller, &dispatcher),
     }
 
     // 4. Teardown & Thread Joining
@@ -457,20 +504,6 @@ fn run_sdl_source<const DECKS: usize>(
         if events.send(input_event).is_err() {
             log::error!("Dispatcher is gone, stopping input");
             break;
-        }
-    }
-}
-
-/// Opens the MIDI controller, or prints why it cannot and exits.
-///
-/// Runs before the TUI takes the screen, so the message stays visible.
-fn open_controller(options: &Options, events: &Sender<InputEvent>) -> MidiInputConnection<()> {
-    match midi::start(options.midi_port, options.pitch_range, events.clone()) {
-        Ok(connection) => connection,
-        Err(e) => {
-            log::error!("Cannot start MIDI input: {e}");
-            eprintln!("Cannot start MIDI input: {e}");
-            std::process::exit(1);
         }
     }
 }
@@ -790,7 +823,7 @@ fn start_deck<const DECKS: usize>(
     deck_routing: [usize; DECKS],
     device_query: Option<&str>,
     // names the deck count's origin when the device cannot carry it
-    input: InputKind,
+    input: Input,
     health: HealthRecorder,
 ) -> anyhow::Result<Stream> {
     let host = cpal::default_host();

@@ -3,25 +3,15 @@ mod cards_config;
 
 use std::{fs::OpenOptions, path::PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use env_logger::Env;
 use log::info;
 
-use crate::app::{QrMode, start};
+use crate::app::{Input, QrMode, start};
 use turntable_lib::{
     pipewire_nodes::{self, NodeKind},
     recorder::RecorderConfig,
 };
-
-/// Which device drives the decks.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum InputKind {
-    /// SDL window: mouse scratching plus the keyboard bindings
-    #[cfg(feature = "sdl")]
-    Touchpad,
-    /// MIDI controller (DDJ-FLX4): jog wheels, transport, tempo faders
-    Midi,
-}
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Turntable Scratch Engine CLI", long_about = None)]
@@ -45,16 +35,20 @@ enum Commands {
 
     /// Run the turntable application
     Run {
-        /// Input device driving the decks
-        #[arg(short('I'), long, value_enum, default_value_t = InputKind::Midi)]
-        input: InputKind,
+        /// Drive the decks from the SDL window: mouse scratching plus the
+        /// keyboard bindings. Without it, a MIDI controller (DDJ-FLX4) drives them
+        #[cfg(feature = "sdl")]
+        #[arg(long)]
+        touchpad: bool,
 
         /// MIDI port index or name substring (default: the first DDJ port)
         #[arg(long)]
+        #[cfg_attr(feature = "sdl", arg(conflicts_with = "touchpad"))]
         midi_port: Option<String>,
 
         /// Tempo fader range as a fraction, e.g. 0.08 for +/-8%
         #[arg(long, default_value_t = 0.08)]
+        #[cfg_attr(feature = "sdl", arg(conflicts_with = "touchpad"))]
         pitch_range: f64,
 
         /// Stereo pair per deck (e.g. "0" for 1 deck, "0,1" for 2, "1,0" for 2 swapped).
@@ -165,6 +159,13 @@ fn link_latest_log(log_path: &std::path::Path) {
     }
 }
 
+fn midi_input(port: &Option<String>, pitch_range: f64) -> Input<'_> {
+    Input::Midi {
+        port: port.as_deref(),
+        pitch_range,
+    }
+}
+
 fn main() {
     let args = Cli::parse();
 
@@ -242,7 +243,8 @@ fn main() {
         }
 
         Commands::Run {
-            input,
+            #[cfg(feature = "sdl")]
+            touchpad,
             midi_port,
             pitch_range,
             routing,
@@ -269,11 +271,18 @@ fn main() {
                 std::process::exit(1);
             }
 
+            #[cfg(feature = "sdl")]
+            let input = if *touchpad {
+                Input::Touchpad
+            } else {
+                midi_input(midi_port, *pitch_range)
+            };
+            #[cfg(not(feature = "sdl"))]
+            let input = midi_input(midi_port, *pitch_range);
+
             log::info!("Starting Turntable: {:?}", args.command);
             start(app::Options {
-                input: *input,
-                midi_port: midi_port.as_deref(),
-                pitch_range: *pitch_range,
+                input,
                 deck_routing: routing.as_deref(),
                 device_query: device.as_deref(),
                 motor_inertia_secs: *motor_inertia,
