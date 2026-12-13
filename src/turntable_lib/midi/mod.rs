@@ -80,22 +80,6 @@ fn find_ddj_port(input: &MidiInput) -> Option<midir::MidiInputPort> {
         .cloned()
 }
 
-/// Whether a controller [`start`] could drive the decks with is plugged in.
-///
-/// `query` names it exactly as it does there. Without one, only a DDJ counts:
-/// ALSA always offers a "Midi Through" port, so the first port `start` settles
-/// for is no evidence of a controller.
-pub fn is_connected(query: Option<&str>) -> bool {
-    let Ok(input) = MidiInput::new("turntable-probe") else {
-        return false;
-    };
-
-    match query {
-        Some(_) => find_port(&input, query).is_ok(),
-        None => find_ddj_port(&input).is_some(),
-    }
-}
-
 /// Logs every MIDI input port, for `turntable list-midi`.
 pub fn list_ports() -> anyhow::Result<Vec<String>> {
     let input = MidiInput::new("turntable-list")?;

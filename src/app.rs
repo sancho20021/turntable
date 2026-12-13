@@ -15,6 +15,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use crossbeam::channel::{Receiver, Sender, bounded};
+use midir::MidiInputConnection;
 
 use localdeck_qr_scanner::{QrScanner, ScanEvent};
 use localdeck_storage::operations::Storage;
@@ -79,55 +80,12 @@ pub const DEFAULT_BUFFER_FRAMES: u32 = 512;
 /// Smallest buffer the command line takes without `--force-buffer`.
 pub const MIN_SAFE_BUFFER_FRAMES: u32 = 256;
 
-/// Which device drives the decks, once [`InputKind::Auto`] has been settled.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum InputSource {
-    #[cfg(feature = "sdl")]
-    Touchpad,
-    Midi,
-}
-
-/// Picks the source [`InputKind::Auto`] leaves open, and says so in the TUI
-/// when there is no controller to pick.
-fn resolve_input(options: &Options, notices: &Notices) -> InputSource {
-    match options.input {
-        #[cfg(feature = "sdl")]
-        InputKind::Touchpad => InputSource::Touchpad,
-        InputKind::Midi => InputSource::Midi,
-
-        // A controller on the bus is the intent to use it, so from here Auto is
-        // as strict as `-I midi`: it is plugged in, it has to work.
-        InputKind::Auto if midi::is_connected(options.midi_port) => InputSource::Midi,
-
-        InputKind::Auto => no_controller(notices),
-    }
-}
-
-/// What [`InputKind::Auto`] settles on when no controller is connected.
-#[cfg(feature = "sdl")]
-fn no_controller(notices: &Notices) -> InputSource {
-    let message = "No MIDI controller connected; using the touchpad. Pass -I midi to require one.";
-    log::info!("{message}");
-    notices.warn(message);
-    InputSource::Touchpad
-}
-
-/// Runs before any thread or device is opened, so nothing has to unwind.
-#[cfg(not(feature = "sdl"))]
-fn no_controller(_notices: &Notices) -> InputSource {
-    eprintln!(
-        "No MIDI controller connected, and this build has no touchpad input.\n\
-         Connect the controller, or rebuild with --features sdl."
-    );
-    std::process::exit(1);
-}
-
-impl InputSource {
+impl InputKind {
     fn name(self) -> &'static str {
         match self {
             #[cfg(feature = "sdl")]
-            InputSource::Touchpad => "touchpad",
-            InputSource::Midi => "MIDI controller",
+            InputKind::Touchpad => "touchpad",
+            InputKind::Midi => "MIDI controller",
         }
     }
 }
@@ -136,11 +94,11 @@ impl InputSource {
 ///
 /// Which pair is which is a fact about the cables, so a rig patched the other
 /// way says so with `--routing 1,0`.
-fn default_routing(input: InputSource) -> Vec<usize> {
+fn default_routing(input: InputKind) -> Vec<usize> {
     match input {
         #[cfg(feature = "sdl")]
-        InputSource::Touchpad => vec![0],
-        InputSource::Midi => (0..midi::flx4::DECKS).collect(),
+        InputKind::Touchpad => vec![0],
+        InputKind::Midi => (0..midi::flx4::DECKS).collect(),
     }
 }
 
@@ -166,7 +124,7 @@ macro_rules! dispatch_app {
 /// Main app loop entrypoint.
 pub fn start(options: Options) {
     let notices = Notices::new();
-    let input = resolve_input(&options, &notices);
+    let input = options.input;
 
     let routing = match options.deck_routing {
         Some(routing) => routing.to_vec(),
@@ -186,7 +144,7 @@ pub fn start(options: Options) {
 
 fn run_app<const DECKS: usize>(
     deck_routing: [usize; DECKS],
-    input: InputSource,
+    input: InputKind,
     notices: Notices,
     options: &Options,
 ) {
@@ -200,6 +158,8 @@ fn run_app<const DECKS: usize>(
     // must stay on the thread that initialised video, the TUI is busy drawing,
     // and a MIDI callback runs on a driver thread we are only handed.
     let (events_snd, events_rcv) = bounded(EVENT_QUEUE_LEN);
+
+    let controller = (input == InputKind::Midi).then(|| open_controller(options, &events_snd));
 
     // Opened before the decks and the stream, so a run that cannot have the
     // library or scanner it needs fails with nothing yet to unwind.
@@ -229,10 +189,10 @@ fn run_app<const DECKS: usize>(
     // about the difference.
     let input_profile = match input {
         #[cfg(feature = "sdl")]
-        InputSource::Touchpad => {
+        InputKind::Touchpad => {
             InputProfile::touchpad(options.sensitivity, options.nudge_responsiveness)
         }
-        InputSource::Midi => {
+        InputKind::Midi => {
             InputProfile::jog_wheel(options.sensitivity, options.nudge_responsiveness)
         }
     };
@@ -241,8 +201,8 @@ fn run_app<const DECKS: usize>(
     // its deck in every message.
     let active_deck = match input {
         #[cfg(feature = "sdl")]
-        InputSource::Touchpad => Some(Arc::new(AtomicUsize::new(0))),
-        InputSource::Midi => None,
+        InputKind::Touchpad => Some(Arc::new(AtomicUsize::new(0))),
+        InputKind::Midi => None,
     };
 
     // One health struct for the whole stream, with a slot per deck. The audio
@@ -329,13 +289,16 @@ fn run_app<const DECKS: usize>(
     // Whichever source owns the main thread blocks here until the app stops.
     match input {
         #[cfg(feature = "sdl")]
-        InputSource::Touchpad => run_sdl_source::<DECKS>(
+        InputKind::Touchpad => run_sdl_source::<DECKS>(
             active_deck.expect("touchpad input always has an active deck"),
             notices.clone(),
             &events_snd,
             &dispatcher,
         ),
-        InputSource::Midi => run_midi_source(options, &events_snd, &dispatcher),
+        InputKind::Midi => run_midi_source(
+            controller.expect("MIDI input always has a controller"),
+            &dispatcher,
+        ),
     }
 
     // 4. Teardown & Thread Joining
@@ -498,25 +461,28 @@ fn run_sdl_source<const DECKS: usize>(
     }
 }
 
-/// Opens the MIDI controller and parks until the app should stop.
+/// Opens the MIDI controller, or prints why it cannot and exits.
 ///
-/// There is nothing for the main thread to do: midir runs the callback on its
-/// own driver thread, and quitting comes from the TUI.
-fn run_midi_source<const DECKS: usize>(
-    options: &Options,
-    events: &Sender<InputEvent>,
-    dispatcher: &JoinHandle<[DeckController; DECKS]>,
-) {
-    let _connection = match midi::start(options.midi_port, options.pitch_range, events.clone()) {
-        // held for the whole run: dropping it closes the port
+/// Runs before the TUI takes the screen, so the message stays visible.
+fn open_controller(options: &Options, events: &Sender<InputEvent>) -> MidiInputConnection<()> {
+    match midi::start(options.midi_port, options.pitch_range, events.clone()) {
         Ok(connection) => connection,
         Err(e) => {
             log::error!("Cannot start MIDI input: {e}");
             eprintln!("Cannot start MIDI input: {e}");
-            return;
+            std::process::exit(1);
         }
-    };
+    }
+}
 
+/// Parks until the app should stop, then closes the controller's port.
+///
+/// There is nothing for the main thread to do: midir runs the callback on its
+/// own driver thread, and quitting comes from the TUI.
+fn run_midi_source<const DECKS: usize>(
+    _controller: MidiInputConnection<()>,
+    dispatcher: &JoinHandle<[DeckController; DECKS]>,
+) {
     while !dispatcher.is_finished() {
         std::thread::sleep(Duration::from_millis(QUIT_POLL_MS as u64));
     }
@@ -824,7 +790,7 @@ fn start_deck<const DECKS: usize>(
     deck_routing: [usize; DECKS],
     device_query: Option<&str>,
     // names the deck count's origin when the device cannot carry it
-    input: InputSource,
+    input: InputKind,
     health: HealthRecorder,
 ) -> anyhow::Result<Stream> {
     let host = cpal::default_host();

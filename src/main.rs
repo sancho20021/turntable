@@ -16,15 +16,6 @@ use turntable_lib::{
 /// Which device drives the decks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum InputKind {
-    #[cfg_attr(
-        feature = "sdl",
-        doc = "Follow the hardware: the controller if one is plugged in, else the touchpad"
-    )]
-    #[cfg_attr(
-        not(feature = "sdl"),
-        doc = "Follow the hardware: the controller, which this build cannot do without"
-    )]
-    Auto,
     /// SDL window: mouse scratching plus the keyboard bindings
     #[cfg(feature = "sdl")]
     Touchpad,
@@ -55,7 +46,7 @@ enum Commands {
     /// Run the turntable application
     Run {
         /// Input device driving the decks
-        #[arg(short('I'), long, value_enum, default_value_t = InputKind::Auto)]
+        #[arg(short('I'), long, value_enum, default_value_t = InputKind::Midi)]
         input: InputKind,
 
         /// MIDI port index or name substring (default: the first DDJ port)
