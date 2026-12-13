@@ -23,8 +23,8 @@ use midir::{Ignore, MidiInput, MidiInputConnection};
 
 use crate::{clock_sync::ExternalClock, input_event::InputEvent, midi::message::MidiMessage};
 
-/// Names a controller port matched by substring, or by index if the query
-/// parses as a number. Without a query, the first port that looks like a DDJ.
+/// The first port whose name contains `query`, ignoring case. Without a
+/// query, the first port that looks like a DDJ.
 fn find_port(input: &MidiInput, query: Option<&str>) -> anyhow::Result<midir::MidiInputPort> {
     let ports = input.ports();
     if ports.is_empty() {
@@ -32,23 +32,18 @@ fn find_port(input: &MidiInput, query: Option<&str>) -> anyhow::Result<midir::Mi
     }
 
     let port = match query.map(str::trim).filter(|q| !q.is_empty()) {
-        Some(query) => match query.parse::<usize>() {
-            Ok(index) => ports.get(index).cloned().with_context(|| {
-                format!("No MIDI port with index {index} (have {})", ports.len())
-            })?,
-            Err(_) => {
-                let needle = query.to_lowercase();
-                ports
-                    .iter()
-                    .find(|port| {
-                        input
-                            .port_name(port)
-                            .is_ok_and(|name| name.to_lowercase().contains(&needle))
-                    })
-                    .cloned()
-                    .with_context(|| format!("No MIDI port matching {query:?}"))?
-            }
-        },
+        Some(query) => {
+            let needle = query.to_lowercase();
+            ports
+                .iter()
+                .find(|port| {
+                    input
+                        .port_name(port)
+                        .is_ok_and(|name| name.to_lowercase().contains(&needle))
+                })
+                .cloned()
+                .with_context(|| format!("No MIDI port matching {query:?}"))?
+        }
         None => find_ddj_port(input).with_context(|| {
             let names = ports
                 .iter()

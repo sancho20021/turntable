@@ -41,7 +41,7 @@ enum Commands {
         #[arg(long)]
         touchpad: bool,
 
-        /// MIDI port index or name substring (default: the first DDJ port)
+        /// MIDI port name substring (default: the first DDJ port)
         #[arg(long)]
         #[cfg_attr(feature = "sdl", arg(conflicts_with = "touchpad"))]
         midi_port: Option<String>,
@@ -199,8 +199,8 @@ fn main() {
             Ok(ports) if ports.is_empty() => println!("No MIDI input ports found"),
             Ok(ports) => {
                 println!("MIDI input ports:");
-                for (i, name) in ports.iter().enumerate() {
-                    println!("  [{i}] {name}");
+                for name in &ports {
+                    println!("  {name}");
                 }
             }
             Err(e) => {
