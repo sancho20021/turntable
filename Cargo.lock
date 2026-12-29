@@ -3341,6 +3341,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex 1.3.0",
+ "symphonia",
  "symphonium",
  "thiserror 2.0.20",
  "toml 0.7.8",
